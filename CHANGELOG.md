@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.1](https://github.com/groundsgg/plugin-resourcepacks/compare/v1.4.0...v1.4.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* personalize resource pack failure feedback ([#45](https://github.com/groundsgg/plugin-resourcepacks/issues/45)) ([aa595ff](https://github.com/groundsgg/plugin-resourcepacks/commit/aa595ffc1af0adb2419c343e5e567c6958c0c264))
+
 ## [1.4.0](https://github.com/groundsgg/plugin-resourcepacks/compare/v1.3.0...v1.4.0) (2026-11-27)
 
 
