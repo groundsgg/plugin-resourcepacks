@@ -13,12 +13,14 @@ class ResourcePacksMessagesTest {
     @Test
     fun `unavailable disconnect remains unprefixed in English and German`() {
         assertEquals(
-            Component.text("Resource packs are currently unavailable. Please try again."),
+            Component.text(
+                "You cannot load your resource packs right now. Please try again shortly."
+            ),
             messages.render(ResourcePacksMessage.PACKS_UNAVAILABLE, Locale.ENGLISH),
         )
         assertEquals(
             Component.text(
-                "Ressourcenpakete sind derzeit nicht verfügbar. Bitte versuche es erneut."
+                "Du kannst deine Ressourcenpakete gerade nicht laden. Versuch es gleich noch einmal."
             ),
             messages.render(ResourcePacksMessage.PACKS_UNAVAILABLE, Locale.GERMAN),
         )
