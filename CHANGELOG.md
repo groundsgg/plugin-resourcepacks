@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.3](https://github.com/groundsgg/plugin-resourcepacks/compare/v1.4.2...v1.4.3) (2026-12-05)
+
+
+### Bug Fixes
+
+* resolve public plugin dependencies from Maven Central ([#49](https://github.com/groundsgg/plugin-resourcepacks/issues/49)) ([e9e0707](https://github.com/groundsgg/plugin-resourcepacks/commit/e9e0707f3320f799167101379a6326a13d15fd8d))
+
 ## [1.4.2](https://github.com/groundsgg/plugin-resourcepacks/compare/v1.4.1...v1.4.2) (2026-12-05)
 
 
