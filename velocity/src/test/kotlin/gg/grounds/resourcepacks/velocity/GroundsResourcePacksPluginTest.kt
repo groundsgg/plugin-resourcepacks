@@ -2020,6 +2020,91 @@ class GroundsResourcePacksPluginTest {
         assertEquals(false, bridge.snapshots.last().second.ready)
     }
 
+    @Test
+    fun `confirmed badge readiness reaches the pending backend before configuration finishes`() {
+        val initial = settings()
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val online = player("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        var bedrock: Boolean? = false
+        val sent = mutableListOf<Pair<Int, ByteArray>>()
+        fun connection(index: Int) =
+            java.lang.reflect.Proxy.newProxyInstance(
+                com.velocitypowered.api.proxy.ServerConnection::class.java.classLoader,
+                arrayOf(com.velocitypowered.api.proxy.ServerConnection::class.java),
+            ) { _, method, args ->
+                when (method.name) {
+                    "sendPluginMessage" -> {
+                        sent += index to (args!![1] as ByteArray)
+                        true
+                    }
+                    else -> defaultValue(method.returnType)
+                }
+            } as com.velocitypowered.api.proxy.ServerConnection
+        val old = connection(1)
+        val target = connection(2)
+        val bridge =
+            VelocityPlayerChatStyleBridge({}, {}, { old }, channelId = "grounds:system_badges")
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), initial),
+                clients,
+                events = events,
+                environment =
+                    mapOf(
+                        "GROUNDS_ENVIRONMENT" to "stage",
+                        "SYSTEM_BADGE_PACK_SHA1S" to "1".repeat(40),
+                    ),
+                appearanceProtocol = { ProtocolVersion.MINECRAFT_1_21_9 },
+                platformLookup = ChatPlatformLookup { bedrock },
+                systemBadgeStyleBridge = bridge,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        clients.created
+            .single()
+            .emit(
+                readyState(
+                    initial,
+                    snapshot(initial, packs = listOf(resolvedPack(role = "platform"))),
+                )
+            )
+        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        terminalStatus(events, online)
+        sent.clear()
+
+        fireSubscribed(
+            plugin,
+            com.velocitypowered.api.event.player.configuration.PlayerFinishConfigurationEvent(
+                online,
+                target,
+            ),
+        )
+
+        assertEquals(listOf(2), sent.map { it.first })
+        assertEquals(1, sent.single().second.last().toInt())
+        sent.clear()
+        bedrock = true
+        fireSubscribed(
+            plugin,
+            com.velocitypowered.api.event.player.configuration.PlayerFinishConfigurationEvent(
+                online,
+                target,
+            ),
+        )
+        assertEquals(listOf(2), sent.map { it.first })
+        assertEquals(0, sent.single().second.last().toInt())
+        plugin.onShutdown(ProxyShutdownEvent())
+        sent.clear()
+        fireSubscribed(
+            plugin,
+            com.velocitypowered.api.event.player.configuration.PlayerFinishConfigurationEvent(
+                online,
+                target,
+            ),
+        )
+        assertTrue(sent.isEmpty())
+    }
+
     private fun plugin(
         gateway: ResourcePackConfigGateway,
         clients: FakeClientFactory,
@@ -2096,6 +2181,14 @@ internal class RecordingPlayerChatStyleBridge(
 
     override fun send(player: Player, snapshot: PlayerChatStyleSnapshot) {
         if (connected) snapshots += player.uniqueId to snapshot
+    }
+
+    override fun sendTo(
+        server: com.velocitypowered.api.proxy.ServerConnection,
+        player: Player,
+        snapshot: PlayerChatStyleSnapshot,
+    ) {
+        send(player, snapshot)
     }
 }
 
