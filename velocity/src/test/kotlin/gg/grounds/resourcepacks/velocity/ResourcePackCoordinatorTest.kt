@@ -1,5 +1,6 @@
 package gg.grounds.resourcepacks.velocity
 
+import com.velocitypowered.api.event.player.PlayerResourcePackStatusEvent.Status
 import com.velocitypowered.api.proxy.Player
 import gg.grounds.resourcepacks.client.PackSetClientState
 import java.util.UUID
@@ -29,6 +30,7 @@ class ResourcePackCoordinatorTest {
                 VelocityPackRequestFactory(),
             )
         coordinator.onLogin(online)
+        coordinator.observeStatus(online, resolvedPack().uuid, Status.SUCCESSFUL)
         state = state.copy(current = null)
         val pending = coordinator.newInitialSession(online)
         assertEquals(InitialPackDelivery.WAITING_FOR_SNAPSHOT, coordinator.onLogin(online, pending))
@@ -118,6 +120,7 @@ class ResourcePackCoordinatorTest {
         val player = player("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 
         coordinator.onLogin(player)
+        coordinator.observeStatus(player, resolvedPack().uuid, Status.SUCCESSFUL)
         coordinator.onLogin(player)
 
         assertEquals(listOf(player.uniqueId), sent)
@@ -192,6 +195,8 @@ class ResourcePackCoordinatorTest {
 
         coordinator.onLogin(first)
         coordinator.onLogin(second)
+        coordinator.observeStatus(first, resolvedPack().uuid, Status.SUCCESSFUL)
+        coordinator.observeStatus(second, resolvedPack().uuid, Status.SUCCESSFUL)
         state = readyState(settings, snapshot(settings, sequence = 2))
         coordinator.onSnapshot(state)
 
@@ -430,8 +435,10 @@ class ResourcePackCoordinatorTest {
                 VelocityPackRequestFactory(),
             )
         coordinator.onLogin(player)
+        coordinator.observeStatus(player, packId, Status.SUCCESSFUL)
         state = readyState(settings, snapshot(settings, sequence = 2))
         coordinator.onServerSwitch(player)
+        assertTrue(coordinator.ownsPack(player, packId))
         assertNull(coordinator.targetId(player.uniqueId, packId))
 
         coordinator.forget(player.uniqueId)
@@ -533,6 +540,41 @@ class ResourcePackCoordinatorTest {
         }
 
         assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun `a stalled sender does not hold the admission lock for other players`() {
+        val configured = settings()
+        val state = readyState(configured, snapshot(configured))
+        val first = player(UUID(0, 1).toString())
+        val second = player(UUID(0, 2).toString())
+        val blocked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val coordinator =
+            ResourcePackCoordinator(
+                { configured },
+                { state },
+                PackSender { player, _ ->
+                    if (player === first) {
+                        blocked.countDown()
+                        assertTrue(release.await(5, TimeUnit.SECONDS))
+                    }
+                },
+                VelocityPackRequestFactory(),
+            )
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val waiting = executor.submit<InitialPackDelivery> { coordinator.onLogin(first) }
+            assertTrue(blocked.await(1, TimeUnit.SECONDS))
+            val other = executor.submit<InitialPackDelivery> { coordinator.onLogin(second) }
+            assertEquals(InitialPackDelivery.SENT, other.get(1, TimeUnit.SECONDS))
+            release.countDown()
+            assertEquals(InitialPackDelivery.SENT, waiting.get(1, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+            coordinator.clear()
+        }
     }
 
     // Break caught: disabling delivery can complete while an old dispatch has captured settings.

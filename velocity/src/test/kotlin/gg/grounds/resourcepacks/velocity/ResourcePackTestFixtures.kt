@@ -213,6 +213,8 @@ internal fun degradedState(settings: ResourcePackSettings, fallback: PackSetSnap
 internal fun player(
     uuid: String,
     identified: () -> Unit = {},
+    locale: java.util.Locale = java.util.Locale.ENGLISH,
+    disconnectMessage: (String) -> Unit = {},
     disconnected: () -> Unit = {},
 ): Player {
     val id = UUID.fromString(uuid)
@@ -227,10 +229,19 @@ internal fun player(
             }
             "disconnect" -> {
                 disconnected()
+                disconnectMessage(
+                    net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
+                        .plainText()
+                        .serialize(args!!.single() as net.kyori.adventure.text.Component)
+                )
                 null
             }
             "identity" -> net.kyori.adventure.identity.Identity.identity(id)
-            "get" -> java.util.Optional.empty<Any>()
+            "getEffectiveLocale" -> locale
+            "get" ->
+                if (args?.singleOrNull() == net.kyori.adventure.identity.Identity.LOCALE)
+                    java.util.Optional.of(locale)
+                else java.util.Optional.empty<Any>()
             "equals" -> proxy === args?.singleOrNull()
             "hashCode" -> id.hashCode()
             "toString" -> "TestPlayer($id)"

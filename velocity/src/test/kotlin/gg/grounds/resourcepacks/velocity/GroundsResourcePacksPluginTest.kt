@@ -37,6 +37,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -357,6 +358,381 @@ class GroundsResourcePacksPluginTest {
             )
         )
         assertTrue(resumed)
+    }
+
+    @Test
+    fun pendingPackOwnershipSurvivesHistoryPressure() {
+        val configured = settings()
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                events = events,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            val pending = player(UUID(0, 0).toString())
+            val pendingContinuation = RecordingContinuation()
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(pending, null)))
+                .execute(pendingContinuation)
+            repeat(4097) { index ->
+                val historical = player(UUID(0, index + 1L).toString())
+                val continuation = RecordingContinuation()
+                requireNotNull(
+                        plugin.onPlayerConfiguration(PlayerConfigurationEvent(historical, null))
+                    )
+                    .execute(continuation)
+                terminalStatus(events, historical)
+                assertEquals(1, continuation.resumes)
+            }
+            assertEquals(0, pendingContinuation.resumes)
+            terminalStatus(events, pending)
+            assertEquals(1, pendingContinuation.resumes)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun activePackLimitRejectsNewAdmissionWithoutEvictingExisting() {
+        val configured = settings()
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val sent = mutableListOf<Player>()
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                events = events,
+                sender = PackSender { player, _ -> sent += player },
+                maxActivePacks = 2,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            val secondPack = UUID(1, 2)
+            clients.created
+                .single()
+                .emit(
+                    readyState(
+                        configured,
+                        snapshot(
+                            configured,
+                            packs =
+                                listOf(resolvedPack(), resolvedPack(order = 2, uuid = secondPack)),
+                        ),
+                    )
+                )
+            val existing = player(UUID(0, 1).toString())
+            val continuation = RecordingContinuation()
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(existing, null)))
+                .execute(continuation)
+            val rejections = mutableListOf<String>()
+            val rejected = player(UUID(0, 2).toString(), disconnectMessage = { rejections += it })
+            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(rejected, null)))
+            assertTrue(rejections.single().contains("proxy is busy"))
+            assertEquals(listOf(existing), sent)
+            terminalStatus(events, existing)
+            assertEquals(0, continuation.resumes)
+            packStatus(
+                events,
+                existing,
+                PlayerResourcePackStatusEvent.Status.SUCCESSFUL,
+                secondPack,
+            )
+            assertEquals(1, continuation.resumes)
+            assertNotNull(
+                plugin.onPlayerConfiguration(
+                    PlayerConfigurationEvent(player(UUID(0, 3).toString()), null)
+                )
+            )
+            assertEquals(2, sent.size)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun `download deadline starts after the snapshot and disconnects before releasing configuration`() {
+        val configured = settings()
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val download = FakeAdmissionDeadline()
+        val snapshotDeadline = FakeSnapshotDeadline()
+        val continuation = RecordingContinuation()
+        val messages = mutableListOf<String>()
+        val online =
+            player(
+                UUID(0, 1).toString(),
+                locale = java.util.Locale.GERMAN,
+                disconnectMessage = {
+                    assertEquals(0, continuation.resumes)
+                    messages += it
+                },
+            )
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                deadline = snapshotDeadline,
+                downloadDeadline = download,
+                events = events,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
+                .execute(continuation)
+            assertTrue(download.entries.isEmpty())
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            assertTrue(snapshotDeadline.entries.single().cancelled)
+            snapshotDeadline.invoke()
+            packStatus(events, online, PlayerResourcePackStatusEvent.Status.DOWNLOADED)
+            download.advanceBy(179)
+            assertTrue(messages.isEmpty())
+            assertEquals(0, continuation.resumes)
+            download.advanceBy(1)
+            assertTrue(messages.single().contains("nicht rechtzeitig geladen"))
+            assertEquals(1, continuation.resumes)
+            terminalStatus(events, online)
+            assertEquals(1, continuation.resumes)
+            assertEquals(1, messages.size)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun `cached inline confirmation completes admission and cancels its download deadline`() {
+        val configured = settings().copy(downloadTimeoutSeconds = 12)
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val download = FakeAdmissionDeadline()
+        val sent = mutableListOf<Player>()
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                events = events,
+                downloadDeadline = download,
+                maxActivePacks = 1,
+                sender =
+                    PackSender { player, _ ->
+                        sent += player
+                        if (sent.size == 1) terminalStatus(events, player)
+                    },
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            assertNull(
+                plugin.onPlayerConfiguration(
+                    PlayerConfigurationEvent(player(UUID(0, 1).toString()), null)
+                )
+            )
+            assertTrue(download.entries.isEmpty())
+            val completion = RecordingContinuation()
+            requireNotNull(
+                    plugin.onPlayerConfiguration(
+                        PlayerConfigurationEvent(player(UUID(0, 2).toString()), null)
+                    )
+                )
+                .execute(completion)
+            download.advanceBy(11)
+            assertEquals(0, completion.resumes)
+            download.advanceBy(1)
+            assertEquals(1, completion.resumes)
+            assertEquals(2, sent.size)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun `required decline and download failure disconnect before releasing configuration`() {
+        for (status in
+            listOf(
+                PlayerResourcePackStatusEvent.Status.DECLINED,
+                PlayerResourcePackStatusEvent.Status.FAILED_DOWNLOAD,
+            )) {
+            val configured = settings()
+            val clients = FakeClientFactory()
+            val events = FakeEventRegistry()
+            val download = FakeAdmissionDeadline()
+            val continuation = RecordingContinuation()
+            val messages = mutableListOf<String>()
+            val online =
+                player(
+                    UUID(0, 1).toString(),
+                    disconnectMessage = {
+                        assertEquals(0, continuation.resumes)
+                        messages += it
+                    },
+                )
+            val plugin =
+                plugin(
+                    FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                    clients,
+                    events = events,
+                    downloadDeadline = download,
+                    maxActivePacks = 1,
+                )
+            plugin.onInitialize(ProxyInitializeEvent())
+            try {
+                clients.created.single().emit(readyState(configured, snapshot(configured)))
+                requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
+                    .execute(continuation)
+                packStatus(events, online, status)
+                assertTrue(messages.single().contains("required resource packs"))
+                assertEquals(1, continuation.resumes)
+                assertTrue(download.entries.single().cancelled)
+                terminalStatus(events, online)
+                assertEquals(1, messages.size)
+            } finally {
+                plugin.onShutdown(ProxyShutdownEvent())
+            }
+        }
+    }
+
+    @Test
+    fun `snapshot waiting has an admission budget independent of active pack pairs`() {
+        val configured = settings()
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val downloads = FakeAdmissionDeadline()
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                events = events,
+                downloadDeadline = downloads,
+                maxActivePacks = 2,
+                maxWaitingForSnapshot = 1,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            val pending = player(UUID(0, 1).toString())
+            val continuation = RecordingContinuation()
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(pending, null)))
+                .execute(continuation)
+            val reasons = mutableListOf<String>()
+            val rejected = player(UUID(0, 2).toString(), disconnectMessage = { reasons += it })
+            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(rejected, null)))
+            assertTrue(reasons.single().contains("proxy is busy"))
+            assertTrue(downloads.entries.isEmpty())
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            assertEquals(1, downloads.entries.size)
+            val admitted = player(UUID(0, 3).toString())
+            assertNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(admitted, null)))
+            terminalStatus(events, pending)
+            assertEquals(1, continuation.resumes)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun `replaced disconnected and stopped downloads cannot expire successor sessions`() {
+        val configured = settings()
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val download = FakeAdmissionDeadline()
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                events = events,
+                downloadDeadline = download,
+                maxActivePacks = 1,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            var kicks = 0
+            fun connect(): Pair<Player, RecordingContinuation> {
+                val online = player(UUID(0, 1).toString()) { kicks++ }
+                val continuation = RecordingContinuation()
+                requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
+                    .execute(continuation)
+                return online to continuation
+            }
+            val (old, oldWaiter) = connect()
+            val (replacement, replacementWaiter) = connect()
+            assertEquals(1, oldWaiter.resumes)
+            assertTrue(download.entries[0].cancelled)
+            download.entries[0].action()
+            terminalStatus(events, old)
+            assertEquals(0, replacementWaiter.resumes)
+            plugin.onDisconnect(
+                DisconnectEvent(replacement, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN)
+            )
+            assertTrue(download.entries[1].cancelled)
+            assertEquals(1, replacementWaiter.resumes)
+            val (_, lastWaiter) = connect()
+            download.entries[1].action()
+            assertEquals(0, lastWaiter.resumes)
+            plugin.onShutdown(ProxyShutdownEvent())
+            assertTrue(download.entries[2].cancelled)
+            download.entries[2].action()
+            assertEquals(0, kicks)
+            assertEquals(1, lastWaiter.resumes)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun `switch offers share the active pair budget and release it at timeout`() {
+        val configured = settings().copy(downloadTimeoutSeconds = 12)
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val download = FakeAdmissionDeadline()
+        val log = FakeResourcePackLog()
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                events = events,
+                log = log,
+                downloadDeadline = download,
+                maxActivePacks = 1,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            val client = clients.created.single()
+            client.emit(readyState(configured, snapshot(configured)))
+            val first = player(UUID(0, 1).toString())
+            assertNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(first, null)))
+            terminalStatus(events, first)
+            val switchPack = UUID(1, 2)
+            client.emit(
+                readyState(
+                    configured,
+                    snapshot(
+                        configured,
+                        sequence = 2,
+                        packs = listOf(resolvedPack(uuid = switchPack)),
+                    ),
+                )
+            )
+            plugin.onServerPostConnect(ServerPostConnectEvent(first, previousServer()))
+            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(first, null)))
+            val rejected = player(UUID(0, 2).toString())
+            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(rejected, null)))
+            assertEquals(2, plugin.runtimeStatus().requested)
+            download.advanceBy(12)
+            val messages = log.messages.size
+            packStatus(events, first, PlayerResourcePackStatusEvent.Status.SUCCESSFUL, switchPack)
+            assertEquals(messages, log.messages.size)
+            assertNotNull(
+                plugin.onPlayerConfiguration(
+                    PlayerConfigurationEvent(player(UUID(0, 3).toString()), null)
+                )
+            )
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
     }
 
     // Break caught: degraded NOT_READY must not manufacture defaults or start CDN I/O.
@@ -689,6 +1065,11 @@ class GroundsResourcePacksPluginTest {
         val secondPin = settings(pin = ResourcePackSourcePinSettings(id = "v1.2.4"))
         gateway.emit(secondPin)
         client.emit(readyState(secondPin, releaseSnapshot(secondPin, "1.2.4")))
+        plugin.onServerPostConnect(ServerPostConnectEvent(online, previousServer()))
+        assertEquals(1, sent.size, "The pending offer still owns both pack IDs")
+        sent.single().packs().forEach { pack ->
+            packStatus(events, online, PlayerResourcePackStatusEvent.Status.SUCCESSFUL, pack.id())
+        }
         plugin.onServerPostConnect(ServerPostConnectEvent(online, previousServer()))
         assertEquals(2, sent.size)
 
@@ -1674,9 +2055,10 @@ class GroundsResourcePacksPluginTest {
         events: FakeEventRegistry,
         player: Player,
         status: PlayerResourcePackStatusEvent.Status,
+        packId: UUID = resolvedPack().uuid,
     ) {
         (events.registered.single().second as ResourcePackStatusListener).onStatus(
-            PlayerResourcePackStatusEvent(player, resolvedPack().uuid, status, null)
+            PlayerResourcePackStatusEvent(player, packId, status, null)
         )
     }
 
@@ -2126,6 +2508,9 @@ class GroundsResourcePacksPluginTest {
         sidebarProtocol: (UUID) -> Int? = { appearanceProtocol(it)?.protocol },
         hudRegistry: PlayerHudAppearanceRegistry = NoopPlayerHudAppearanceRegistry,
         appliedHashes: (UUID) -> Set<String> = { emptySet() },
+        downloadDeadline: ResourcePackAdmissionDeadline = FakeAdmissionDeadline(),
+        maxActivePacks: Int = 4096,
+        maxWaitingForSnapshot: Int = 4096,
     ) =
         GroundsResourcePacksPlugin(
             dataDirectory = directory,
@@ -2147,6 +2532,9 @@ class GroundsResourcePacksPluginTest {
             sidebarProtocol = sidebarProtocol,
             hudRegistry = hudRegistry,
             appliedHashes = appliedHashes,
+            downloadDeadline = downloadDeadline,
+            maxActivePacks = maxActivePacks,
+            maxWaitingForSnapshot = maxWaitingForSnapshot,
         )
 
     private fun fireSubscribed(plugin: GroundsResourcePacksPlugin, event: Any) {
@@ -2222,6 +2610,34 @@ internal class FakeSnapshotDeadline : ResourcePackSnapshotDeadline {
     }
 
     fun invoke(index: Int = 0) = entries[index].action()
+
+    override fun close() {
+        entries.forEach { it.cancelled = true }
+    }
+}
+
+private class FakeAdmissionDeadline : ResourcePackAdmissionDeadline {
+    data class Entry(val at: Long, val action: () -> Unit, var cancelled: Boolean = false)
+
+    val entries = mutableListOf<Entry>()
+    private var time = 0L
+
+    override fun schedule(delaySeconds: Long, action: () -> Unit): AutoCloseable {
+        val entry = Entry(time + delaySeconds, action)
+        entries += entry
+        return AutoCloseable { entry.cancelled = true }
+    }
+
+    fun advanceBy(seconds: Long) {
+        time += seconds
+        entries
+            .toList()
+            .filter { it.at <= time && !it.cancelled }
+            .forEach {
+                it.cancelled = true
+                it.action()
+            }
+    }
 
     override fun close() {
         entries.forEach { it.cancelled = true }

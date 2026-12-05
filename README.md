@@ -30,7 +30,8 @@ The default document seeds the Stable Grounds PackSet only when no operator docu
     "pin": null
   },
   "required": true,
-  "prompt": "Grounds benötigt seine Resourcepacks."
+  "prompt": "Grounds benötigt seine Resourcepacks.",
+  "downloadTimeoutSeconds": 180
 }
 ```
 
@@ -60,6 +61,17 @@ release pins do not poll periodically. Configuration updates resolve in the back
 adopted only at the next safe transition. Validated CDN state is cached under the plugin data
 directory at `packset-cache` (normally
 `plugins/plugin-resourcepacks/packset-cache`).
+
+Initial configuration waits for every offered pack to reach a terminal status. Required packs must
+all load successfully. `downloadTimeoutSeconds` is a positive per-offer timeout, measured after
+the proxy queues the offer. It defaults to 180 seconds when omitted. If a required pack has not
+finished by then, the player is disconnected and can retry. The separate wait for an initial
+validated snapshot remains 15 seconds.
+
+Each proxy admits up to 4,096 active player/pack pairs and 4,096 players waiting for a snapshot.
+When either limit is full, a new join that needs that capacity is disconnected with a retry
+message. In-progress offers keep their status ownership. A changed offer that overlaps a pending
+pack ID can be offered at a later server switch.
 
 An arbitrary HTTPS origin is an administrator capability. Until service-config has application-level
 administrator authorization, all configuration writes must remain inside the current

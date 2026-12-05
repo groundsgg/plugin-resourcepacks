@@ -1,7 +1,6 @@
 package gg.grounds.resourcepacks.velocity
 
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 internal interface ResourcePackSnapshotDeadline : AutoCloseable {
@@ -10,43 +9,34 @@ internal interface ResourcePackSnapshotDeadline : AutoCloseable {
 
 internal class ScheduledResourcePackSnapshotDeadline(private val delaySeconds: Long = 15) :
     ResourcePackSnapshotDeadline {
-    private val executor =
-        Executors.newSingleThreadScheduledExecutor { runnable ->
-            Thread(runnable, "resource-pack-snapshot-deadline").apply { isDaemon = true }
-        }
-    private val monitor = Any()
-    private val tasks = mutableSetOf<ScheduledFuture<*>>()
-    private var closed = false
+    private val scheduler =
+        ScheduledResourcePackAdmissionDeadline("resource-pack-snapshot-deadline")
 
     override fun schedule(action: () -> Unit): AutoCloseable =
-        synchronized(monitor) {
-            if (closed) return@synchronized AutoCloseable {}
-            lateinit var task: ScheduledFuture<*>
-            task =
-                executor.schedule(
-                    {
-                        synchronized(monitor) { tasks.remove(task) }
-                        action()
-                    },
-                    delaySeconds,
-                    TimeUnit.SECONDS,
-                )
-            tasks += task
-            AutoCloseable {
-                synchronized(monitor) {
-                    tasks.remove(task)
-                    task.cancel(false)
-                }
+        scheduler.schedule(delaySeconds, action)
+
+    override fun close() = scheduler.close()
+}
+
+internal interface ResourcePackAdmissionDeadline : AutoCloseable {
+    fun schedule(delaySeconds: Long, action: () -> Unit): AutoCloseable
+}
+
+internal class ScheduledResourcePackAdmissionDeadline(
+    threadName: String = "resource-pack-download-deadline"
+) : ResourcePackAdmissionDeadline {
+    private val executor =
+        ScheduledThreadPoolExecutor(1) { runnable ->
+                Thread(runnable, threadName).apply { isDaemon = true }
             }
-        }
+            .apply { removeOnCancelPolicy = true }
+
+    override fun schedule(delaySeconds: Long, action: () -> Unit): AutoCloseable {
+        val task = executor.schedule(action, delaySeconds, TimeUnit.SECONDS)
+        return AutoCloseable { task.cancel(false) }
+    }
 
     override fun close() {
-        synchronized(monitor) {
-            if (closed) return
-            closed = true
-            tasks.forEach { it.cancel(false) }
-            tasks.clear()
-        }
         executor.shutdownNow()
     }
 }

@@ -73,6 +73,9 @@ internal constructor(
     private val sidebarProtocol: (java.util.UUID) -> Int? = { appearanceProtocol(it)?.protocol },
     private val hudRegistry: PlayerHudAppearanceRegistry = NoopPlayerHudAppearanceRegistry,
     private val appliedHashes: (java.util.UUID) -> Set<String> = { emptySet() },
+    downloadDeadline: ResourcePackAdmissionDeadline = ScheduledResourcePackAdmissionDeadline(),
+    maxActivePacks: Int = 4096,
+    maxWaitingForSnapshot: Int = 4096,
 ) {
     @Inject
     constructor(
@@ -170,11 +173,6 @@ internal constructor(
             requestFactory = VelocityPackRequestFactory(),
             deliveryObserver =
                 ResourcePackDeliveryObserver { player, prepared ->
-                    appearanceTracker.get()?.offered(player.uniqueId, prepared.packHashes)
-                    sidebarTracker.get()?.offered(player.uniqueId, prepared.packHashes)
-                    dialogueTracker.get()?.offered(player.uniqueId, prepared.packHashes)
-                    systemBadgeTracker.get()?.offered(player.uniqueId, prepared.packHashes)
-                    hudTracker.get()?.offered(player.uniqueId, prepared.packHashes)
                     publishChatStyle(player)
                     log.info(
                         "Resource-pack request sent (playerId=${player.uniqueId}, " +
@@ -184,9 +182,23 @@ internal constructor(
                 },
             deliveryExpectation =
                 ResourcePackDeliveryExpectation { player, prepared ->
+                    synchronized(deadlines) {
+                        if (initialDeadlines[player.uniqueId]?.player === player) {
+                            appearanceTracker.get()?.offered(player.uniqueId, prepared.packHashes)
+                            sidebarTracker.get()?.offered(player.uniqueId, prepared.packHashes)
+                            dialogueTracker.get()?.offered(player.uniqueId, prepared.packHashes)
+                            systemBadgeTracker.get()?.offered(player.uniqueId, prepared.packHashes)
+                            hudTracker.get()?.offered(player.uniqueId, prepared.packHashes)
+                        }
+                    }
                     configurationWaiter.expect(player.uniqueId, prepared.packIds)
                 },
-            initialDeliveryCompleted = InitialPackDeliveryCompletion(::completeInitialConfiguration),
+            initialDeliveryCompleted =
+                InitialPackDeliveryCompletion(::completeInitialConfiguration),
+            deadline = downloadDeadline,
+            deliveryFailed = ::packDeliveryFailed,
+            maxActivePacks = maxActivePacks,
+            maxWaitingForSnapshot = maxWaitingForSnapshot,
         )
 
     private var client: ResourcePackClient? = null
@@ -241,39 +253,45 @@ internal constructor(
         val listener =
             ResourcePackStatusListener(
                 metrics,
-                { player, packId -> coordinator.ownsPack(player, packId) },
-                coordinator::targetId,
+                coordinator::observeStatus,
                 log,
-                statusObserver@{ player, packId, status ->
+                statusObserver@{ ownership, packId, status ->
+                    val player = ownership.session.player
                     val playerId = player.uniqueId
+                    if (
+                        ownership.initial &&
+                            ownership.required &&
+                            !status.isIntermediate &&
+                            status != PlayerResourcePackStatusEvent.Status.SUCCESSFUL
+                    ) {
+                        abortInitial(playerId, ownership.session, ResourcePacksMessage.PACKS_FAILED)
+                        return@statusObserver
+                    }
                     val observed =
                         synchronized(deadlines) {
                             if (stopped.get()) return@synchronized null
                             val initial =
-                                initialDeadlines[playerId]?.takeIf { it.player === player }
-                                    ?: return@synchronized null
+                                initialDeadlines[playerId]?.takeIf {
+                                    it.session === ownership.session
+                                } ?: return@synchronized null
                             val publishAppearance =
                                 when (status) {
                                     PlayerResourcePackStatusEvent.Status.SUCCESSFUL -> {
-                                        if (packId != null) {
-                                            tracker.loaded(playerId, packId)
-                                            sidebarTracker.get()?.loaded(playerId, packId)
-                                            dialogueTracker.get()?.loaded(playerId, packId)
-                                            systemBadgeTracker.get()?.loaded(playerId, packId)
-                                            hudTracker.get()?.loaded(playerId, packId)
-                                        }
+                                        tracker.loaded(playerId, packId)
+                                        sidebarTracker.get()?.loaded(playerId, packId)
+                                        dialogueTracker.get()?.loaded(playerId, packId)
+                                        systemBadgeTracker.get()?.loaded(playerId, packId)
+                                        hudTracker.get()?.loaded(playerId, packId)
                                         true
                                     }
                                     PlayerResourcePackStatusEvent.Status.ACCEPTED,
                                     PlayerResourcePackStatusEvent.Status.DOWNLOADED -> false
                                     else -> {
-                                        if (packId != null) {
-                                            tracker.failed(playerId, packId)
-                                            sidebarTracker.get()?.failed(playerId, packId)
-                                            dialogueTracker.get()?.failed(playerId, packId)
-                                            systemBadgeTracker.get()?.failed(playerId, packId)
-                                            hudTracker.get()?.failed(playerId, packId)
-                                        }
+                                        tracker.failed(playerId, packId)
+                                        sidebarTracker.get()?.failed(playerId, packId)
+                                        dialogueTracker.get()?.failed(playerId, packId)
+                                        systemBadgeTracker.get()?.failed(playerId, packId)
+                                        hudTracker.get()?.failed(playerId, packId)
                                         true
                                     }
                                 }
@@ -286,12 +304,13 @@ internal constructor(
                         if (observed.publishAppearance) publishSystemBadgeStyle(player)
                         publishSidebarStyle(player)
                     } finally {
-                        configurationWaiter.onStatus(
-                            playerId,
-                            packId,
-                            status,
-                            observed.initial.completion,
-                        )
+                        if (ownership.initial)
+                            configurationWaiter.onStatus(
+                                playerId,
+                                packId,
+                                status,
+                                observed.initial.completion,
+                            )
                     }
                 },
             )
@@ -324,25 +343,28 @@ internal constructor(
         val session = coordinator.newInitialSession(event.player())
         val initial = InitialDeadline(event.player(), completion, session)
         var previous: CompletableFuture<Void>? = null
+        var existingWait: CompletableFuture<Void>? = null
         var replacedHandle: AutoCloseable? = null
         var registered = false
         try {
             val delivery =
                 coordinator.onLogin(event.player(), session) {
-                    if (stopped.get()) false
-                    else {
+                    synchronized(deadlines) {
+                        if (stopped.get()) return@synchronized false
+                        val current = initialDeadlines[playerId]
+                        if (current?.player === event.player() && !current.completion.isDone) {
+                            existingWait = current.completion
+                            return@synchronized false
+                        }
                         previous = configurationWaiter.begin(playerId, completion)
-                        replacedHandle =
-                            synchronized(deadlines) {
-                                if (initialDeadlines[playerId]?.player !== event.player()) {
-                                    appearanceTracker.get()?.reset(playerId)
-                                    sidebarTracker.get()?.reset(playerId)
-                                    dialogueTracker.get()?.reset(playerId)
-                                    systemBadgeTracker.get()?.reset(playerId)
-                                    hudTracker.get()?.reset(playerId)
-                                }
-                                initialDeadlines.put(playerId, initial)?.handle
-                            }
+                        if (current?.player !== event.player()) {
+                            appearanceTracker.get()?.reset(playerId)
+                            sidebarTracker.get()?.reset(playerId)
+                            dialogueTracker.get()?.reset(playerId)
+                            systemBadgeTracker.get()?.reset(playerId)
+                            hudTracker.get()?.reset(playerId)
+                        }
+                        replacedHandle = initialDeadlines.put(playerId, initial)?.handle
                         registered = true
                         true
                     }
@@ -353,9 +375,19 @@ internal constructor(
                     if (registered) configurationWaiter.seal(playerId, completion)
                     else completion.complete(null)
                 InitialPackDelivery.WAITING_FOR_SNAPSHOT -> scheduleSnapshotDeadline(initial)
+                InitialPackDelivery.REJECTED -> rejectInitialAdmission(playerId, session)
+                InitialPackDelivery.EXISTING_SESSION -> {
+                    val existing =
+                        synchronized(deadlines) {
+                            initialDeadlines[playerId]
+                                ?.takeIf { it.player === event.player() }
+                                ?.completion
+                        }
+                    return existing?.takeUnless { it.isDone }?.let(EventTask::resumeWhenComplete)
+                }
             }
         } catch (failure: Throwable) {
-            forgetInitial(initial)
+            if (registered) abortInitial(playerId, session, ResourcePacksMessage.PACKS_UNAVAILABLE)
             throw failure
         } finally {
             try {
@@ -364,7 +396,8 @@ internal constructor(
                 previous?.complete(null)
             }
         }
-        return if (completion.isDone) null else EventTask.resumeWhenComplete(completion)
+        val wait = existingWait ?: completion
+        return if (wait.isDone) null else EventTask.resumeWhenComplete(wait)
     }
 
     @Subscribe
@@ -582,6 +615,7 @@ internal constructor(
         if (stopped.get()) return
         val nextSource =
             try {
+                require(next.downloadTimeoutSeconds > 0)
                 next.toClientSource()
             } catch (_: IllegalArgumentException) {
                 log.warn("Resource-pack settings rejected (reason=invalid_settings)")
@@ -596,7 +630,7 @@ internal constructor(
                 "enabled=${next.enabled}, required=${next.required})"
         )
 
-        coordinator.reconcileSettings(next) {
+        coordinator.reconcileSettings {
             synchronized(lifecycle) {
                 if (stopped.get()) {
                     false
@@ -644,7 +678,12 @@ internal constructor(
     private fun completeInitialConfiguration(
         playerId: java.util.UUID,
         session: InitialDeliverySession,
+        delivery: InitialPackDelivery,
     ) {
+        if (delivery == InitialPackDelivery.REJECTED) {
+            rejectInitialAdmission(playerId, session)
+            return
+        }
         val initial =
             synchronized(deadlines) {
                 initialDeadlines[playerId]
@@ -681,31 +720,68 @@ internal constructor(
         if (id.length <= 123) id else "${id.take(120)}..."
 
     private fun expireInitialDelivery(playerId: java.util.UUID, session: InitialDeadline) {
-        if (!coordinator.cancelInitial(playerId, session.session)) return
-        synchronized(deadlines) {
-            if (initialDeadlines[playerId] !== session) return
-            initialDeadlines.remove(playerId)
-        }
-        try {
-            session.player.disconnect(
-                messages.render(ResourcePacksMessage.PACKS_UNAVAILABLE, session.player)
-            )
-        } finally {
-            configurationWaiter.forget(playerId, session.completion)
+        if (coordinator.cancelInitial(playerId, session.session))
+            abortInitial(playerId, session.session, ResourcePacksMessage.PACKS_UNAVAILABLE)
+    }
+
+    private fun rejectInitialAdmission(playerId: java.util.UUID, session: InitialDeliverySession) {
+        log.warn("Resource-pack offer rejected (phase=configuration, reason=admission_limit)")
+        abortInitial(playerId, session, ResourcePacksMessage.PACKS_BUSY)
+    }
+
+    private fun packDeliveryFailed(
+        session: InitialDeliverySession,
+        initial: Boolean,
+        required: Boolean,
+        failure: PackDeliveryFailure,
+    ) {
+        val playerId = session.player.uniqueId
+        log.warn(
+            "Resource-pack offer ended (phase=${if (initial) "configuration" else "switch"}, reason=${failure.name.lowercase()})"
+        )
+        if (!initial) return
+        if (required) {
+            val message =
+                if (failure == PackDeliveryFailure.TIMEOUT) ResourcePacksMessage.PACKS_TIMED_OUT
+                else ResourcePacksMessage.PACKS_UNAVAILABLE
+            abortInitial(playerId, session, message)
+        } else {
+            val completion =
+                synchronized(deadlines) {
+                    initialDeadlines[playerId]?.takeIf { it.session === session }?.completion
+                } ?: return
+            configurationWaiter.forget(playerId, completion)
         }
     }
 
-    private fun forgetInitial(initial: InitialDeadline) {
-        val playerId = initial.player.uniqueId
-        coordinator.forget(playerId, initial.session)
-        val handle =
+    private fun abortInitial(
+        playerId: java.util.UUID,
+        session: InitialDeliverySession,
+        message: ResourcePacksMessage,
+    ) {
+        val initial =
             synchronized(deadlines) {
-                if (initialDeadlines[playerId] === initial)
-                    initialDeadlines.remove(playerId)?.handle
-                else null
+                val current =
+                    initialDeadlines[playerId]?.takeIf { !stopped.get() && it.session === session }
+                        ?: return
+                if (!configurationWaiter.detach(playerId, current.completion)) return
+                initialDeadlines.remove(playerId)
+                appearanceTracker.get()?.forget(playerId)
+                sidebarTracker.get()?.forget(playerId)
+                dialogueTracker.get()?.forget(playerId)
+                systemBadgeTracker.get()?.forget(playerId)
+                hudTracker.get()?.forget(playerId)
+                current
             }
-        handle?.close()
-        configurationWaiter.forget(playerId, initial.completion)
+        coordinator.forget(playerId, session)
+        initial.handle?.close()
+        try {
+            initial.player.disconnect(messages.render(message, initial.player))
+            initial.completion.complete(null)
+        } catch (failure: Throwable) {
+            initial.completion.completeExceptionally(failure)
+            throw failure
+        }
     }
 
     private class InitialDeadline(
