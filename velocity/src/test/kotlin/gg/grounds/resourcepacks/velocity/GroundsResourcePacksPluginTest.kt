@@ -683,8 +683,8 @@ class GroundsResourcePacksPluginTest {
     }
 
     @Test
-    fun `switch offers share the active pair budget and release it at timeout`() {
-        val configured = settings().copy(downloadTimeoutSeconds = 12)
+    fun `expired optional switch keeps its pack budget until disconnect`() {
+        val configured = settings(required = false).copy(downloadTimeoutSeconds = 12)
         val clients = FakeClientFactory()
         val events = FakeEventRegistry()
         val download = FakeAdmissionDeadline()
@@ -725,11 +725,180 @@ class GroundsResourcePacksPluginTest {
             val messages = log.messages.size
             packStatus(events, first, PlayerResourcePackStatusEvent.Status.SUCCESSFUL, switchPack)
             assertEquals(messages, log.messages.size)
+            assertNull(
+                plugin.onPlayerConfiguration(
+                    PlayerConfigurationEvent(player(UUID(0, 3).toString()), null)
+                )
+            )
+            plugin.onDisconnect(
+                DisconnectEvent(first, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN)
+            )
             assertNotNull(
                 plugin.onPlayerConfiguration(
                     PlayerConfigurationEvent(player(UUID(0, 3).toString()), null)
                 )
             )
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun expiredOptionalPackIdCannotConfirmRequiredReoffer() {
+        val optional = settings(required = false).copy(downloadTimeoutSeconds = 12)
+        val gateway = FakeConfigGateway(ConfigRegistrationResult.ready(), optional)
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val download = FakeAdmissionDeadline()
+        val sent = mutableListOf<Player>()
+        var kicks = 0
+        val old = player(UUID(0, 1).toString()) { kicks++ }
+        val plugin =
+            plugin(
+                gateway,
+                clients,
+                events = events,
+                downloadDeadline = download,
+                sender = PackSender { player, _ -> sent += player },
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            val client = clients.created.single()
+            client.emit(readyState(optional, snapshot(optional)))
+            val first = RecordingContinuation()
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+                .execute(first)
+            download.advanceBy(12)
+            assertEquals(1, first.resumes)
+            assertEquals(0, kicks)
+
+            val required = optional.copy(required = true)
+            gateway.emit(required)
+            client.emit(readyState(required, snapshot(required, sequence = 2)))
+            val unsafe = RecordingContinuation()
+            plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null))?.execute(unsafe)
+            terminalStatus(events, old)
+            assertEquals(
+                0,
+                unsafe.resumes,
+                "An old terminal status cannot confirm a required reoffer",
+            )
+            assertEquals(1, kicks)
+            assertEquals(listOf(old), sent)
+
+            val replacement = player(old.uniqueId.toString())
+            val current = RecordingContinuation()
+            requireNotNull(
+                    plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
+                )
+                .execute(current)
+            terminalStatus(events, old)
+            assertEquals(0, current.resumes)
+            terminalStatus(events, replacement)
+            assertEquals(1, current.resumes)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun liveOptionalSwitchCannotReleaseNewRequiredConfiguration() {
+        val optional = settings(required = false)
+        val gateway = FakeConfigGateway(ConfigRegistrationResult.ready(), optional)
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        var kicks = 0
+        val old = player(UUID(0, 1).toString()) { kicks++ }
+        val plugin = plugin(gateway, clients, events = events)
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            val client = clients.created.single()
+            client.emit(readyState(optional, snapshot(optional)))
+            assertNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+            terminalStatus(events, old)
+            client.emit(readyState(optional, snapshot(optional, sequence = 2)))
+            plugin.onServerPostConnect(ServerPostConnectEvent(old, previousServer()))
+            assertEquals(2, plugin.runtimeStatus().requested)
+
+            val required = optional.copy(required = true)
+            gateway.emit(required)
+            client.emit(readyState(required, snapshot(required, sequence = 3)))
+            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+            assertEquals(
+                1,
+                kicks,
+                "Required configuration must end explicitly if its offer is ambiguous",
+            )
+            assertEquals(2, plugin.runtimeStatus().requested)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun expiredRequiredSwitchDisconnectsBeforeAnotherConfiguration() {
+        val required = settings().copy(downloadTimeoutSeconds = 12)
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val download = FakeAdmissionDeadline()
+        val messages = mutableListOf<String>()
+        val old = player(UUID(0, 1).toString(), disconnectMessage = { messages += it })
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), required),
+                clients,
+                events = events,
+                downloadDeadline = download,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            val client = clients.created.single()
+            client.emit(readyState(required, snapshot(required)))
+            assertNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+            terminalStatus(events, old)
+            client.emit(readyState(required, snapshot(required, sequence = 2)))
+            plugin.onServerPostConnect(ServerPostConnectEvent(old, previousServer()))
+            assertEquals(2, plugin.runtimeStatus().requested)
+            download.advanceBy(12)
+            plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null))
+            assertEquals(1, messages.size)
+            assertTrue(messages.single().contains("did not load in time"))
+            assertEquals(2, plugin.runtimeStatus().requested)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun snapshotDeadlineCannotAbortAnAlreadyReservedOffer() {
+        val configured = settings()
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val snapshotDeadline = FakeSnapshotDeadline()
+        val download = FakeAdmissionDeadline()
+        var kicks = 0
+        val online = player(UUID(0, 1).toString()) { kicks++ }
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                deadline = snapshotDeadline,
+                downloadDeadline = download,
+                events = events,
+                sender = PackSender { _, _ -> snapshotDeadline.invoke() },
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            val continuation = RecordingContinuation()
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
+                .execute(continuation)
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            assertEquals(0, kicks)
+            assertEquals(0, continuation.resumes)
+            assertTrue(snapshotDeadline.entries.single().cancelled)
+            assertEquals(1, download.entries.size)
+            terminalStatus(events, online)
+            assertEquals(1, continuation.resumes)
         } finally {
             plugin.onShutdown(ProxyShutdownEvent())
         }
@@ -1719,8 +1888,10 @@ class GroundsResourcePacksPluginTest {
         clients.created.single().emit(readyState(initial, snapshot(initial)))
         assertEquals(emptyList(), sent)
         deadline.throwOnSchedule = false
-        val eventsTask = plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
-        assertEquals(listOf(online), sent)
+        assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
+        val replacement = player(online.uniqueId.toString())
+        val eventsTask = plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
+        assertEquals(listOf(replacement), sent)
         assertTrue(eventsTask != null)
     }
 
@@ -2168,12 +2339,13 @@ class GroundsResourcePacksPluginTest {
     }
 
     @Test
-    fun `failed delayed request rolls back unsent ids before different ready request succeeds`() {
+    fun `failed delayed send closes the connection and releases the admission`() {
         val initial = settings()
         val clients = FakeClientFactory()
         val events = FakeEventRegistry()
         val deadline = FakeSnapshotDeadline()
-        val online = player("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
+        var kicks = 0
+        val online = player("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa") { kicks++ }
         val retried = resolvedPack(uuid = UUID.fromString("22222222-2222-2222-2222-222222222222"))
         var attempts = 0
         val plugin =
@@ -2192,20 +2364,27 @@ class GroundsResourcePacksPluginTest {
         val client = clients.created.single()
         client.emit(readyState(initial, snapshot(initial)))
         assertEquals(1, attempts)
-        assertFalse(deadline.entries.single().cancelled)
-        client.emit(readyState(initial, snapshot(initial, sequence = 2, packs = listOf(retried))))
-        assertEquals(2, attempts)
         assertTrue(deadline.entries.single().cancelled)
-        assertEquals(0, continuation.resumes)
+        assertEquals(1, kicks)
+        assertEquals(1, continuation.resumes)
+        client.emit(readyState(initial, snapshot(initial, sequence = 2, packs = listOf(retried))))
+        assertEquals(1, attempts)
+        val replacement = player(online.uniqueId.toString())
+        val successor = RecordingContinuation()
+        requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null)))
+            .execute(successor)
+        terminalStatus(events, online)
+        assertEquals(2, attempts)
+        assertEquals(0, successor.resumes)
         (events.registered.single().second as ResourcePackStatusListener).onStatus(
             PlayerResourcePackStatusEvent(
-                online,
+                replacement,
                 retried.uuid,
                 PlayerResourcePackStatusEvent.Status.SUCCESSFUL,
                 null,
             )
         )
-        assertEquals(1, continuation.resumes)
+        assertEquals(1, successor.resumes)
     }
 
     @Test

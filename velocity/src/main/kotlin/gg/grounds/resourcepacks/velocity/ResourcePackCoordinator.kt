@@ -4,6 +4,8 @@ import com.velocitypowered.api.event.player.PlayerResourcePackStatusEvent.Status
 import com.velocitypowered.api.proxy.Player
 import gg.grounds.resourcepacks.client.PackSetClientState
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicBoolean
 
 fun interface PackSender {
     fun send(player: Player, request: net.kyori.adventure.resource.ResourcePackRequest)
@@ -14,10 +16,15 @@ internal enum class InitialPackDelivery {
     WAITING_FOR_SNAPSHOT,
     EXISTING_SESSION,
     REJECTED,
+    SEND_FAILED,
     NO_REQUEST,
 }
 
-internal class InitialDeliverySession internal constructor(val player: Player)
+internal class InitialDeliverySession
+internal constructor(val player: Player, val configuration: CompletableFuture<Void>? = null) {
+    @Volatile var disconnectQueued: CompletableFuture<Void>? = null
+    val disconnectStarted = AtomicBoolean(false)
+}
 
 internal fun interface ResourcePackDeliveryObserver {
     fun sent(player: Player, prepared: PreparedPackRequest)
@@ -69,16 +76,18 @@ internal class ResourcePackCoordinator(
     private val maxWaitingForSnapshot: Int = 4096,
 ) {
     private val delivery = Any()
-    private val sent = HashMap<UUID, String>()
+    private val latestOffer = HashMap<UUID, LatestOffer>()
     private val pendingInitial = HashMap<UUID, InitialDeliverySession>()
     private val initiallyCompleted = HashMap<UUID, InitialDeliverySession>()
     private val dispatching = HashMap<UUID, PackDispatch>()
     private val targetAttributions = LinkedHashMap<PlayerPack, TargetAttribution>(16, 0.75f, true)
     private val activePacks = HashMap<UUID, MutableMap<UUID, PackDispatch>>()
-    private var activePackCount = 0
+    private val quarantined = HashMap<UUID, MutableSet<UUID>>()
+    private var reservedPackCount = 0
     private var closed = false
 
-    fun newInitialSession(player: Player) = InitialDeliverySession(player)
+    fun newInitialSession(player: Player, configuration: CompletableFuture<Void>? = null) =
+        InitialDeliverySession(player, configuration)
 
     fun onLogin(player: Player): InitialPackDelivery = onLogin(player, newInitialSession(player))
 
@@ -92,21 +101,41 @@ internal class ResourcePackCoordinator(
                 if (closed || session.player !== player) return InitialPackDelivery.NO_REQUEST
                 val playerId = player.uniqueId
                 val previous = sessionFor(playerId)
-                if (
-                    previous?.player === player &&
-                        (pendingInitial[playerId] === previous ||
-                            dispatching.containsKey(playerId) ||
-                            activePacks.containsKey(playerId))
-                )
+                val samePlayer = previous?.takeIf { it.player === player }
+                if (samePlayer?.disconnectQueued != null)
                     return InitialPackDelivery.EXISTING_SESSION
-                if (!register()) return InitialPackDelivery.NO_REQUEST
-                if (previous != null && previous.player !== player) forgetLocked(playerId)
-                initiallyCompleted.remove(playerId)
                 val configured = settings()
                 val prepared =
                     configured
                         ?.takeIf { it.enabled }
                         ?.let { requestFactory.prepare(it, clientState()) }
+                if (samePlayer != null) {
+                    if (pendingInitial[playerId] === samePlayer)
+                        return InitialPackDelivery.EXISTING_SESSION
+                    val inFlight =
+                        dispatching[playerId] ?: activePacks[playerId]?.values?.lastOrNull()
+                    if (inFlight != null || samePlayer.configuration?.isDone == false) {
+                        val required = configured?.enabled != false && configured?.required != false
+                        val fingerprint = prepared?.fingerprint
+                        val awaitingSameOffer =
+                            inFlight?.initial == true &&
+                                inFlight.prepared.fingerprint == fingerprint
+                        val confirmed =
+                            latestOffer[playerId]?.let {
+                                it.confirmed && it.fingerprint == fingerprint
+                            } == true
+                        if (!required || awaitingSameOffer || confirmed)
+                            return InitialPackDelivery.EXISTING_SESSION
+                        closeSessionLocked(playerId, samePlayer)
+                        return@synchronized StagedDelivery(
+                            InitialPackDelivery.EXISTING_SESSION,
+                            rejectedSession = samePlayer,
+                        )
+                    }
+                }
+                if (!register()) return InitialPackDelivery.NO_REQUEST
+                if (previous != null && samePlayer == null) forgetLocked(playerId)
+                initiallyCompleted.remove(playerId)
                 when {
                     prepared != null -> {
                         initiallyCompleted[playerId] = session
@@ -141,7 +170,12 @@ internal class ResourcePackCoordinator(
         val staged =
             synchronized(delivery) {
                 val playerId = player.uniqueId
-                if (closed || session.player !== player || initiallyCompleted[playerId] !== session)
+                if (
+                    closed ||
+                        session.player !== player ||
+                        initiallyCompleted[playerId] !== session ||
+                        session.disconnectQueued != null
+                )
                     return
                 val configured = settings() ?: return
                 val prepared = requestFactory.prepare(configured, clientState()) ?: return
@@ -186,7 +220,17 @@ internal class ResourcePackCoordinator(
                                 finishInitialLocked(playerId, session, it.result)
                         }
                 }
-            val result = finishStaged(session, staged, initial = true, isolateSendFailure = true)
+            val result =
+                try {
+                    finishStaged(session, staged, initial = true, isolateSendFailure = true)
+                } catch (failure: Throwable) {
+                    initialDeliveryCompleted.completed(
+                        playerId,
+                        session,
+                        InitialPackDelivery.SEND_FAILED,
+                    )
+                    throw failure
+                }
             if (result != InitialPackDelivery.WAITING_FOR_SNAPSHOT)
                 initialDeliveryCompleted.completed(playerId, session, result)
         }
@@ -209,8 +253,14 @@ internal class ResourcePackCoordinator(
     fun cancelInitial(playerId: UUID, session: InitialDeliverySession): Boolean =
         synchronized(delivery) {
             if (pendingInitial[playerId] !== session) return@synchronized false
-            forgetLocked(playerId)
+            closeSessionLocked(playerId, session)
             true
+        }
+
+    fun closeSession(playerId: UUID, session: InitialDeliverySession): CompletableFuture<Void>? =
+        synchronized(delivery) {
+            if (sessionFor(playerId) !== session) return@synchronized null
+            closeSessionLocked(playerId, session)
         }
 
     internal fun targetId(playerId: UUID, packId: UUID?): String? =
@@ -232,18 +282,23 @@ internal class ResourcePackCoordinator(
         synchronized(delivery) {
             val playerId = player.uniqueId
             val session =
-                sessionFor(playerId)?.takeIf { it.player === player } ?: return@synchronized null
+                sessionFor(playerId)?.takeIf { it.player === player && it.disconnectQueued == null }
+                    ?: return@synchronized null
             val key = PlayerPack(playerId, packId)
             val active = activePacks[playerId]?.get(packId)
             val attribution = targetAttribution(key) ?: return@synchronized null
             if (active == null) return@synchronized OwnedPackStatus(session, attribution.targetId)
             if (!status.isIntermediate) {
-                if (active.initial && active.required && status != Status.SUCCESSFUL)
-                    releaseLocked(active)
-                else {
+                if (active.initial && active.required && status != Status.SUCCESSFUL) {
+                    closeSessionLocked(playerId, session)
+                } else {
+                    if (status != Status.SUCCESSFUL) active.allSuccessful = false
                     releasePackLocked(active, packId)
                     rememberLocked(key, attribution)
-                    if (active.remaining.isEmpty()) active.handle?.close()
+                    if (active.remaining.isEmpty()) {
+                        active.offer.confirmed = active.allSuccessful
+                        active.handle?.close()
+                    }
                 }
             }
             OwnedPackStatus(session, attribution.targetId, active.initial, active.required)
@@ -256,7 +311,9 @@ internal class ResourcePackCoordinator(
             pendingInitial.clear()
             initiallyCompleted.clear()
             dispatching.clear()
-            sent.clear()
+            latestOffer.clear()
+            quarantined.clear()
+            reservedPackCount = 0
             targetAttributions.clear()
         }
         deadline.close()
@@ -275,13 +332,28 @@ internal class ResourcePackCoordinator(
         initiallyCompleted[playerId] = session
     }
 
-    private fun forgetLocked(playerId: UUID) {
+    private fun forgetLocked(playerId: UUID, preserveQuarantine: Boolean = false) {
         pendingInitial.remove(playerId)
         initiallyCompleted.remove(playerId)
-        sent.remove(playerId)
+        latestOffer.remove(playerId)
         dispatching.remove(playerId)
+        if (!preserveQuarantine) reservedPackCount -= quarantined.remove(playerId)?.size ?: 0
         activePacks[playerId]?.values?.toSet()?.forEach(::releaseLocked)
         targetAttributions.keys.removeIf { it.playerId == playerId }
+    }
+
+    private fun closeSessionLocked(
+        playerId: UUID,
+        session: InitialDeliverySession,
+    ): CompletableFuture<Void> {
+        session.disconnectQueued?.let {
+            return it
+        }
+        val disconnected = CompletableFuture<Void>()
+        session.disconnectQueued = disconnected
+        forgetLocked(playerId, preserveQuarantine = true)
+        initiallyCompleted[playerId] = session
+        return disconnected
     }
 
     private fun stageLocked(
@@ -291,11 +363,22 @@ internal class ResourcePackCoordinator(
         timeoutSeconds: Long,
         initial: Boolean,
     ): StagedDelivery {
+        val latest = latestOffer[playerId]
         if (
-            sent[playerId] == prepared.fingerprint ||
-                dispatching[playerId]?.prepared?.fingerprint == prepared.fingerprint
+            latest?.fingerprint == prepared.fingerprint &&
+                (latest.confirmed ||
+                    !initial && (latest.enqueued || dispatching.containsKey(playerId)))
         )
             return StagedDelivery(InitialPackDelivery.SENT)
+        val blocked = quarantined[playerId]
+        if (blocked != null && prepared.packIds.any(blocked::contains)) {
+            if (initial && !prepared.request.required())
+                return StagedDelivery(InitialPackDelivery.NO_REQUEST)
+            return StagedDelivery(
+                InitialPackDelivery.REJECTED,
+                failure = PackDeliveryFailure.OVERLAP,
+            )
+        }
         // The client identifies a response by pack ID. Overlapping offers cannot share one ID.
         val existing = activePacks[playerId]
         if (
@@ -306,7 +389,7 @@ internal class ResourcePackCoordinator(
                 InitialPackDelivery.REJECTED,
                 failure = PackDeliveryFailure.OVERLAP,
             )
-        if (prepared.packIds.size > maxActivePacks - activePackCount)
+        if (prepared.packIds.size > maxActivePacks - reservedPackCount)
             return StagedDelivery(
                 InitialPackDelivery.REJECTED,
                 failure = PackDeliveryFailure.CAPACITY,
@@ -325,10 +408,12 @@ internal class ResourcePackCoordinator(
         // Cached responses can arrive during the send, so install ownership and expectations first.
         attempt.rollback = deliveryExpectation.expect(session.player, prepared)
         dispatching[playerId] = attempt
+        latestOffer[playerId] = attempt.offer
+        if (initial) finishInitialLocked(playerId, session, InitialPackDelivery.SENT)
         if (prepared.packIds.isNotEmpty()) {
             val packs = activePacks.getOrPut(playerId, ::HashMap)
             prepared.packIds.forEach { packs[it] = attempt }
-            activePackCount += prepared.packIds.size
+            reservedPackCount += prepared.packIds.size
         }
         return StagedDelivery(InitialPackDelivery.SENT, attempt)
     }
@@ -342,7 +427,14 @@ internal class ResourcePackCoordinator(
         val attempt =
             staged.attempt
                 ?: return staged.result.also {
-                    if (!initial)
+                    if (staged.rejectedSession != null)
+                        deliveryFailed(
+                            staged.rejectedSession,
+                            true,
+                            true,
+                            PackDeliveryFailure.OVERLAP,
+                        )
+                    else if (!initial)
                         staged.failure?.let { failure ->
                             deliveryFailed(session, false, false, failure)
                         }
@@ -356,21 +448,18 @@ internal class ResourcePackCoordinator(
             synchronized(delivery) {
                 if (dispatching.remove(playerId, attempt)) {
                     releaseLocked(attempt)
-                    if (!isolateSendFailure) forgetLocked(playerId)
+                    latestOffer.remove(playerId, attempt.offer)
                 }
                 attempt.rollback()
             }
-            if (isolateSendFailure && failure is Exception)
-                return InitialPackDelivery.WAITING_FOR_SNAPSHOT
+            if (isolateSendFailure && failure is Exception) return InitialPackDelivery.SEND_FAILED
             throw failure
         }
         val delivered =
             synchronized(delivery) {
                 if (!dispatching.remove(playerId, attempt)) false
                 else {
-                    sent[playerId] = attempt.prepared.fingerprint
-                    if (attempt.initial)
-                        finishInitialLocked(playerId, session, InitialPackDelivery.SENT)
+                    attempt.offer.enqueued = true
                     true
                 }
             }
@@ -408,10 +497,17 @@ internal class ResourcePackCoordinator(
                 )
                     false
                 else {
-                    attempt.remaining.forEach {
-                        targetAttributions.remove(PlayerPack(attempt.playerId, it))
+                    if (attempt.required) {
+                        closeSessionLocked(attempt.playerId, attempt.session)
+                    } else {
+                        val ambiguous = attempt.remaining.toSet()
+                        ambiguous.forEach {
+                            targetAttributions.remove(PlayerPack(attempt.playerId, it))
+                        }
+                        releaseLocked(attempt)
+                        quarantined.getOrPut(attempt.playerId, ::HashSet).addAll(ambiguous)
+                        reservedPackCount += ambiguous.size
                     }
-                    releaseLocked(attempt)
                     true
                 }
             }
@@ -426,7 +522,7 @@ internal class ResourcePackCoordinator(
     private fun releasePackLocked(attempt: PackDispatch, packId: UUID) {
         val packs = activePacks[attempt.playerId] ?: return
         if (!packs.remove(packId, attempt)) return
-        activePackCount--
+        reservedPackCount--
         attempt.remaining.remove(packId)
         if (packs.isEmpty()) activePacks.remove(attempt.playerId)
     }
@@ -452,7 +548,13 @@ internal class ResourcePackCoordinator(
         val result: InitialPackDelivery,
         val attempt: PackDispatch? = null,
         val failure: PackDeliveryFailure? = null,
+        val rejectedSession: InitialDeliverySession? = null,
     )
+
+    private class LatestOffer(val fingerprint: String) {
+        var enqueued = false
+        var confirmed = false
+    }
 
     private class PackDispatch(
         val playerId: UUID,
@@ -463,6 +565,8 @@ internal class ResourcePackCoordinator(
         val attributions: Map<UUID, TargetAttribution>,
     ) {
         val required: Boolean = prepared.request.required()
+        val offer = LatestOffer(prepared.fingerprint)
+        var allSuccessful = true
         val remaining = attributions.keys.toMutableSet()
         var rollback: () -> Unit = {}
         var handle: AutoCloseable? = null

@@ -340,10 +340,10 @@ internal constructor(
         if (stopped.get()) return null
         val playerId = event.player().uniqueId
         val completion = CompletableFuture<Void>()
-        val session = coordinator.newInitialSession(event.player())
+        val session = coordinator.newInitialSession(event.player(), completion)
         val initial = InitialDeadline(event.player(), completion, session)
         var previous: CompletableFuture<Void>? = null
-        var existingWait: CompletableFuture<Void>? = null
+        var previousDisconnect: CompletableFuture<Void>? = null
         var replacedHandle: AutoCloseable? = null
         var registered = false
         try {
@@ -352,11 +352,8 @@ internal constructor(
                     synchronized(deadlines) {
                         if (stopped.get()) return@synchronized false
                         val current = initialDeadlines[playerId]
-                        if (current?.player === event.player() && !current.completion.isDone) {
-                            existingWait = current.completion
-                            return@synchronized false
-                        }
                         previous = configurationWaiter.begin(playerId, completion)
+                        previousDisconnect = current?.session?.disconnectQueued
                         if (current?.player !== event.player()) {
                             appearanceTracker.get()?.reset(playerId)
                             sidebarTracker.get()?.reset(playerId)
@@ -376,12 +373,14 @@ internal constructor(
                     else completion.complete(null)
                 InitialPackDelivery.WAITING_FOR_SNAPSHOT -> scheduleSnapshotDeadline(initial)
                 InitialPackDelivery.REJECTED -> rejectInitialAdmission(playerId, session)
+                InitialPackDelivery.SEND_FAILED ->
+                    abortInitial(playerId, session, ResourcePacksMessage.PACKS_UNAVAILABLE)
                 InitialPackDelivery.EXISTING_SESSION -> {
                     val existing =
                         synchronized(deadlines) {
                             initialDeadlines[playerId]
                                 ?.takeIf { it.player === event.player() }
-                                ?.completion
+                                ?.let { it.session.disconnectQueued ?: it.completion }
                         }
                     return existing?.takeUnless { it.isDone }?.let(EventTask::resumeWhenComplete)
                 }
@@ -393,11 +392,18 @@ internal constructor(
             try {
                 replacedHandle?.close()
             } finally {
-                previous?.complete(null)
+                previous?.let { wait ->
+                    val closing = previousDisconnect
+                    if (closing == null) wait.complete(null)
+                    else
+                        closing.whenComplete { _, failure ->
+                            if (failure == null) wait.complete(null)
+                            else wait.completeExceptionally(failure)
+                        }
+                }
             }
         }
-        val wait = existingWait ?: completion
-        return if (wait.isDone) null else EventTask.resumeWhenComplete(wait)
+        return if (completion.isDone) null else EventTask.resumeWhenComplete(completion)
     }
 
     @Subscribe
@@ -422,6 +428,7 @@ internal constructor(
             disconnected.initial.handle?.close()
         } finally {
             configurationWaiter.forget(event.player.uniqueId, disconnected.initial.completion)
+            disconnected.initial.session.disconnectQueued?.complete(null)
         }
         disconnected.dialogueAppearance?.let { dialogueStyleBridge.send(event.player, it) }
         disconnected.appearance?.let { chatStyleBridge.send(event.player, it) }
@@ -485,9 +492,13 @@ internal constructor(
         dialogueStyleBridge.unregister()
         systemBadgeStyleBridge.unregister()
         snapshotDeadline.close()
-        synchronized(deadlines) {
-            initialDeadlines.values.forEach { it.handle?.close() }
-            initialDeadlines.clear()
+        val abandoned =
+            synchronized(deadlines) {
+                initialDeadlines.values.toList().also { initialDeadlines.clear() }
+            }
+        abandoned.forEach {
+            it.handle?.close()
+            it.session.disconnectQueued?.complete(null)
         }
         configurationWaiter.clear()
         synchronized(lifecycle) {
@@ -680,9 +691,11 @@ internal constructor(
         session: InitialDeliverySession,
         delivery: InitialPackDelivery,
     ) {
-        if (delivery == InitialPackDelivery.REJECTED) {
-            rejectInitialAdmission(playerId, session)
-            return
+        when (delivery) {
+            InitialPackDelivery.REJECTED -> return rejectInitialAdmission(playerId, session)
+            InitialPackDelivery.SEND_FAILED ->
+                return abortInitial(playerId, session, ResourcePacksMessage.PACKS_UNAVAILABLE)
+            else -> Unit
         }
         val initial =
             synchronized(deadlines) {
@@ -739,13 +752,12 @@ internal constructor(
         log.warn(
             "Resource-pack offer ended (phase=${if (initial) "configuration" else "switch"}, reason=${failure.name.lowercase()})"
         )
-        if (!initial) return
         if (required) {
             val message =
                 if (failure == PackDeliveryFailure.TIMEOUT) ResourcePacksMessage.PACKS_TIMED_OUT
                 else ResourcePacksMessage.PACKS_UNAVAILABLE
             abortInitial(playerId, session, message)
-        } else {
+        } else if (initial) {
             val completion =
                 synchronized(deadlines) {
                     initialDeadlines[playerId]?.takeIf { it.session === session }?.completion
@@ -759,27 +771,30 @@ internal constructor(
         session: InitialDeliverySession,
         message: ResourcePacksMessage,
     ) {
+        val queued =
+            coordinator.closeSession(playerId, session) ?: session.disconnectQueued ?: return
+        if (stopped.get() || !session.disconnectStarted.compareAndSet(false, true)) return
         val initial =
             synchronized(deadlines) {
-                val current =
-                    initialDeadlines[playerId]?.takeIf { !stopped.get() && it.session === session }
-                        ?: return
-                if (!configurationWaiter.detach(playerId, current.completion)) return
-                initialDeadlines.remove(playerId)
-                appearanceTracker.get()?.forget(playerId)
-                sidebarTracker.get()?.forget(playerId)
-                dialogueTracker.get()?.forget(playerId)
-                systemBadgeTracker.get()?.forget(playerId)
-                hudTracker.get()?.forget(playerId)
-                current
+                initialDeadlines[playerId]
+                    ?.takeIf { it.session === session }
+                    ?.also { current ->
+                        configurationWaiter.detach(playerId, current.completion)
+                        appearanceTracker.get()?.forget(playerId)
+                        sidebarTracker.get()?.forget(playerId)
+                        dialogueTracker.get()?.forget(playerId)
+                        systemBadgeTracker.get()?.forget(playerId)
+                        hudTracker.get()?.forget(playerId)
+                    }
             }
-        coordinator.forget(playerId, session)
-        initial.handle?.close()
+        initial?.handle?.close()
         try {
-            initial.player.disconnect(messages.render(message, initial.player))
-            initial.completion.complete(null)
+            session.player.disconnect(messages.render(message, session.player))
+            queued.complete(null)
+            session.configuration?.complete(null)
         } catch (failure: Throwable) {
-            initial.completion.completeExceptionally(failure)
+            queued.completeExceptionally(failure)
+            session.configuration?.completeExceptionally(failure)
             throw failure
         }
     }
