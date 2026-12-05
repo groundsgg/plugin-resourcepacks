@@ -2,8 +2,10 @@ package gg.grounds.resourcepacks.velocity
 
 import com.google.inject.Inject
 import com.velocitypowered.api.event.EventTask
+import com.velocitypowered.api.event.ResultedEvent.ComponentResult
 import com.velocitypowered.api.event.Subscribe
 import com.velocitypowered.api.event.connection.DisconnectEvent
+import com.velocitypowered.api.event.connection.LoginEvent
 import com.velocitypowered.api.event.connection.PluginMessageEvent
 import com.velocitypowered.api.event.player.PlayerResourcePackStatusEvent
 import com.velocitypowered.api.event.player.ServerPostConnectEvent
@@ -165,7 +167,11 @@ internal constructor(
         Translations.forBundle("gg.grounds.resourcepacks.messages", javaClass.classLoader)
     private val deadlines = Any()
     private val initialDeadlines = HashMap<java.util.UUID, InitialDeadline>()
-    private val displacedDisconnects = IdentityHashMap<Player, InitialDeliverySession>()
+    // One entry per live physical login. Every additional connection for a UUID reserves one
+    // of the bounded overlap slots before Velocity can enter its non-cancellable configuration.
+    private val connections =
+        HashMap<java.util.UUID, IdentityHashMap<Player, InitialDeliverySession?>>()
+    private var overlappingConnections = 0
     private val coordinator =
         ResourcePackCoordinator(
             settings = configured::get,
@@ -340,6 +346,30 @@ internal constructor(
         subscription.deliverLatestIfAvailable()
     }
 
+    @Subscribe(priority = Short.MIN_VALUE)
+    fun onLogin(event: LoginEvent) {
+        if (!event.result.isAllowed) return
+        val player = event.player
+        val playerId = player.uniqueId
+        val admitted =
+            synchronized(deadlines) {
+                if (stopped.get() || !player.isActive) return
+                val physical = connections.getOrPut(playerId) { IdentityHashMap(1) }
+                if (physical.containsKey(player)) return
+                if (physical.isNotEmpty()) {
+                    if (overlappingConnections >= maxDisplacedDisconnects) return@synchronized false
+                    overlappingConnections++
+                }
+                physical[player] = null
+                true
+            }
+        if (!admitted) {
+            event.result =
+                ComponentResult.denied(disconnectMessage(ResourcePacksMessage.PACKS_BUSY, player))
+            log.warn("Resource-pack login rejected (reason=disconnect_capacity)")
+        }
+    }
+
     @Subscribe
     fun onPlayerConfiguration(event: PlayerConfigurationEvent): EventTask? {
         val player = event.player()
@@ -350,7 +380,6 @@ internal constructor(
         val initial = InitialDeadline(player, completion, session)
         var previous: CompletableFuture<Void>? = null
         var displaced: InitialDeliverySession? = null
-        var disconnectCapacityReached = false
         var replacedHandle: AutoCloseable? = null
         var registered = false
         try {
@@ -358,19 +387,13 @@ internal constructor(
                 coordinator.onLogin(player, session) {
                     synchronized(deadlines) {
                         if (stopped.get() || !player.isActive) return@synchronized false
-                        displaced = displacedDisconnects[player]
+                        val physical = connections[playerId] ?: return@synchronized false
+                        if (!physical.containsKey(player)) return@synchronized false
+                        displaced = physical[player]?.takeIf { it.disconnectQueued != null }
                         if (displaced != null) return@synchronized false
                         val current = initialDeadlines[playerId]
                         val closing = current?.session?.disconnectQueued
-                        if (
-                            current != null && current.player !== player && closing?.isDone == false
-                        ) {
-                            if (displacedDisconnects.size >= maxDisplacedDisconnects) {
-                                disconnectCapacityReached = true
-                                return@synchronized false
-                            }
-                            displacedDisconnects[current.player] = current.session
-                        }
+                        physical[player] = session
                         previous =
                             configurationWaiter.begin(playerId, completion).takeIf {
                                 closing == null
@@ -390,7 +413,6 @@ internal constructor(
             displaced?.let {
                 return closingConfigurationTask(playerId, it)
             }
-            if (disconnectCapacityReached) return rejectReplacementAtDisconnectCapacity(player)
             when (delivery) {
                 InitialPackDelivery.SENT,
                 InitialPackDelivery.NO_REQUEST ->
@@ -417,11 +439,7 @@ internal constructor(
     }
 
     private fun existingConfigurationTask(playerId: java.util.UUID, player: Player): EventTask? {
-        val session =
-            synchronized(deadlines) {
-                initialDeadlines[playerId]?.takeIf { it.player === player }?.session
-                    ?: displacedDisconnects[player]
-            } ?: return null
+        val session = synchronized(deadlines) { connections[playerId]?.get(player) } ?: return null
         return closingConfigurationTask(playerId, session)
     }
 
@@ -469,11 +487,14 @@ internal constructor(
     fun onDisconnect(event: DisconnectEvent) {
         val (displaced, disconnected) =
             synchronized(deadlines) {
-                val closing = displacedDisconnects.remove(event.player)
-                if (closing != null) return@synchronized closing to null
                 val playerId = event.player.uniqueId
+                val physical = connections[playerId] ?: return
+                if (!physical.containsKey(event.player)) return
+                val session = physical.remove(event.player)
+                if (physical.isEmpty()) connections.remove(playerId) else overlappingConnections--
                 val initial =
-                    initialDeadlines[playerId]?.takeIf { it.player === event.player } ?: return
+                    initialDeadlines[playerId]?.takeIf { it.player === event.player }
+                        ?: return@synchronized session to null
                 initialDeadlines.remove(playerId)
                 hudTracker.get()?.forget(playerId)
                 null to
@@ -558,19 +579,17 @@ internal constructor(
         dialogueStyleBridge.unregister()
         systemBadgeStyleBridge.unregister()
         snapshotDeadline.close()
-        val (abandoned, displaced) =
+        val (abandoned, sessions) =
             synchronized(deadlines) {
                 val current = initialDeadlines.values.toList()
-                val closing = displacedDisconnects.values.toList()
+                val physical = connections.values.flatMap { it.values.filterNotNull() }
                 initialDeadlines.clear()
-                displacedDisconnects.clear()
-                current to closing
+                connections.clear()
+                overlappingConnections = 0
+                current to physical
             }
-        abandoned.forEach {
-            it.handle?.close()
-            it.session.completeDisconnect()
-        }
-        displaced.forEach(InitialDeliverySession::completeDisconnect)
+        abandoned.forEach { it.handle?.close() }
+        sessions.forEach(InitialDeliverySession::completeDisconnect)
         configurationWaiter.clear()
         synchronized(lifecycle) {
             configToClose = configListener
@@ -870,28 +889,6 @@ internal constructor(
             )
             retryDisconnect(playerId, session)
         }
-    }
-
-    private fun rejectReplacementAtDisconnectCapacity(player: Player): EventTask? {
-        log.warn("Resource-pack offer rejected (phase=configuration, reason=disconnect_capacity)")
-        val reason = disconnectMessage(ResourcePacksMessage.PACKS_BUSY, player)
-        try {
-            player.disconnect(reason)
-            return null
-        } catch (failure: Exception) {
-            log.warn(
-                "Resource-pack disconnect failed (attempt=initial, errorType=${failure.javaClass.simpleName})"
-            )
-        }
-        try {
-            if (player.isActive) player.disconnect(reason)
-        } catch (failure: Exception) {
-            log.warn(
-                "Resource-pack disconnect failed (attempt=retry, errorType=${failure.javaClass.simpleName})"
-            )
-        }
-        // This connection never acquired an admission or a stored continuation.
-        return EventTask.withContinuation {}
     }
 
     private fun disconnectMessage(message: ResourcePacksMessage, player: Player): Component =

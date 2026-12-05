@@ -1,8 +1,10 @@
 package gg.grounds.resourcepacks.velocity
 
 import com.velocitypowered.api.event.Continuation
+import com.velocitypowered.api.event.EventTask
 import com.velocitypowered.api.event.Subscribe
 import com.velocitypowered.api.event.connection.DisconnectEvent
+import com.velocitypowered.api.event.connection.LoginEvent
 import com.velocitypowered.api.event.connection.PluginMessageEvent
 import com.velocitypowered.api.event.connection.PostLoginEvent
 import com.velocitypowered.api.event.player.PlayerResourcePackStatusEvent
@@ -28,6 +30,8 @@ import gg.grounds.resourcepacks.client.PackSetSource
 import java.lang.reflect.Proxy
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -42,6 +46,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import net.kyori.adventure.resource.ResourcePackRequest
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer
 
 class GroundsResourcePacksPluginTest {
     // Break caught: Velocity cannot load the plugin or order plugin-config before it with bad
@@ -121,7 +126,7 @@ class GroundsResourcePacksPluginTest {
         val initialSnapshot = snapshot(initial, packs = listOf(resolvedPack(role = "platform")))
         val client = clients.created.single()
         client.emit(readyState(initial, initialSnapshot))
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        plugin.configure(online)
         assertFalse(query.appearanceOf(online.uniqueId).chatFontReady)
 
         terminalStatus(events, online)
@@ -129,7 +134,7 @@ class GroundsResourcePacksPluginTest {
         assertEquals(emptyList(), bridge.snapshots)
 
         val sendsBeforeRepeatedConfiguration = sends
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        plugin.configure(online)
         assertEquals(sendsBeforeRepeatedConfiguration, sends)
         assertTrue(query.appearanceOf(online.uniqueId).chatFontReady)
 
@@ -212,7 +217,7 @@ class GroundsResourcePacksPluginTest {
                     snapshot(initial, packs = listOf(resolvedPack(role = "platform"))),
                 )
             )
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        plugin.configure(online)
         terminalStatus(events, online)
         assertFalse(bridge.snapshots.last().second.ready)
 
@@ -306,6 +311,7 @@ class GroundsResourcePacksPluginTest {
         fireSubscribed(plugin, ServerPostConnectEvent(online, null))
         assertEquals(0, sent.size)
 
+        fireSubscribed(plugin, LoginEvent(online, null))
         fireSubscribed(plugin, PlayerConfigurationEvent(online, null))
         assertEquals(1, sent.size)
     }
@@ -324,8 +330,7 @@ class GroundsResourcePacksPluginTest {
         val snapshot = snapshot(initial)
         clients.created.single().emit(readyState(initial, snapshot))
 
-        val task =
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
+        val task = requireNotNull(plugin.configure(online))
         var resumed = false
         task.execute(
             object : Continuation {
@@ -376,15 +381,11 @@ class GroundsResourcePacksPluginTest {
             clients.created.single().emit(readyState(configured, snapshot(configured)))
             val pending = player(UUID(0, 0).toString())
             val pendingContinuation = RecordingContinuation()
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(pending, null)))
-                .execute(pendingContinuation)
+            requireNotNull(plugin.configure(pending)).execute(pendingContinuation)
             repeat(4097) { index ->
                 val historical = player(UUID(0, index + 1L).toString())
                 val continuation = RecordingContinuation()
-                requireNotNull(
-                        plugin.onPlayerConfiguration(PlayerConfigurationEvent(historical, null))
-                    )
-                    .execute(continuation)
+                requireNotNull(plugin.configure(historical)).execute(continuation)
                 terminalStatus(events, historical)
                 assertEquals(1, continuation.resumes)
             }
@@ -427,11 +428,10 @@ class GroundsResourcePacksPluginTest {
                 )
             val existing = player(UUID(0, 1).toString())
             val continuation = RecordingContinuation()
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(existing, null)))
-                .execute(continuation)
+            requireNotNull(plugin.configure(existing)).execute(continuation)
             val rejections = mutableListOf<String>()
             val rejected = player(UUID(0, 2).toString(), disconnectMessage = { rejections += it })
-            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(rejected, null)))
+            assertNull(plugin.configure(rejected))
             assertTrue(rejections.single().contains("proxy is busy"))
             assertEquals(listOf(existing), sent)
             terminalStatus(events, existing)
@@ -443,11 +443,7 @@ class GroundsResourcePacksPluginTest {
                 secondPack,
             )
             assertEquals(1, continuation.resumes)
-            assertNotNull(
-                plugin.onPlayerConfiguration(
-                    PlayerConfigurationEvent(player(UUID(0, 3).toString()), null)
-                )
-            )
+            assertNotNull(plugin.configure(player(UUID(0, 3).toString())))
             assertEquals(2, sent.size)
         } finally {
             plugin.onShutdown(ProxyShutdownEvent())
@@ -482,8 +478,7 @@ class GroundsResourcePacksPluginTest {
             )
         plugin.onInitialize(ProxyInitializeEvent())
         try {
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-                .execute(continuation)
+            requireNotNull(plugin.configure(online)).execute(continuation)
             assertTrue(download.entries.isEmpty())
             clients.created.single().emit(readyState(configured, snapshot(configured)))
             assertTrue(snapshotDeadline.entries.single().cancelled)
@@ -526,19 +521,10 @@ class GroundsResourcePacksPluginTest {
         plugin.onInitialize(ProxyInitializeEvent())
         try {
             clients.created.single().emit(readyState(configured, snapshot(configured)))
-            assertNull(
-                plugin.onPlayerConfiguration(
-                    PlayerConfigurationEvent(player(UUID(0, 1).toString()), null)
-                )
-            )
+            assertNull(plugin.configure(player(UUID(0, 1).toString())))
             assertTrue(download.entries.isEmpty())
             val completion = RecordingContinuation()
-            requireNotNull(
-                    plugin.onPlayerConfiguration(
-                        PlayerConfigurationEvent(player(UUID(0, 2).toString()), null)
-                    )
-                )
-                .execute(completion)
+            requireNotNull(plugin.configure(player(UUID(0, 2).toString()))).execute(completion)
             download.advanceBy(11)
             assertEquals(0, completion.resumes)
             download.advanceBy(1)
@@ -581,8 +567,7 @@ class GroundsResourcePacksPluginTest {
             plugin.onInitialize(ProxyInitializeEvent())
             try {
                 clients.created.single().emit(readyState(configured, snapshot(configured)))
-                requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-                    .execute(continuation)
+                requireNotNull(plugin.configure(online)).execute(continuation)
                 packStatus(events, online, status)
                 assertTrue(messages.single().contains("required resource packs"))
                 assertEquals(1, continuation.resumes)
@@ -614,17 +599,16 @@ class GroundsResourcePacksPluginTest {
         try {
             val pending = player(UUID(0, 1).toString())
             val continuation = RecordingContinuation()
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(pending, null)))
-                .execute(continuation)
+            requireNotNull(plugin.configure(pending)).execute(continuation)
             val reasons = mutableListOf<String>()
             val rejected = player(UUID(0, 2).toString(), disconnectMessage = { reasons += it })
-            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(rejected, null)))
+            assertNull(plugin.configure(rejected))
             assertTrue(reasons.single().contains("proxy is busy"))
             assertTrue(downloads.entries.isEmpty())
             clients.created.single().emit(readyState(configured, snapshot(configured)))
             assertEquals(1, downloads.entries.size)
             val admitted = player(UUID(0, 3).toString())
-            assertNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(admitted, null)))
+            assertNotNull(plugin.configure(admitted))
             terminalStatus(events, pending)
             assertEquals(1, continuation.resumes)
         } finally {
@@ -653,8 +637,7 @@ class GroundsResourcePacksPluginTest {
             fun connect(): Pair<Player, RecordingContinuation> {
                 val online = player(UUID(0, 1).toString()) { kicks++ }
                 val continuation = RecordingContinuation()
-                requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-                    .execute(continuation)
+                requireNotNull(plugin.configure(online)).execute(continuation)
                 return online to continuation
             }
             val (old, oldWaiter) = connect()
@@ -703,7 +686,7 @@ class GroundsResourcePacksPluginTest {
             val client = clients.created.single()
             client.emit(readyState(configured, snapshot(configured)))
             val first = player(UUID(0, 1).toString())
-            assertNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(first, null)))
+            assertNotNull(plugin.configure(first))
             terminalStatus(events, first)
             val switchPack = UUID(1, 2)
             client.emit(
@@ -717,27 +700,19 @@ class GroundsResourcePacksPluginTest {
                 )
             )
             plugin.onServerPostConnect(ServerPostConnectEvent(first, previousServer()))
-            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(first, null)))
+            assertNull(plugin.configure(first))
             val rejected = player(UUID(0, 2).toString())
-            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(rejected, null)))
+            assertNull(plugin.configure(rejected))
             assertEquals(2, plugin.runtimeStatus().requested)
             download.advanceBy(12)
             val messages = log.messages.size
             packStatus(events, first, PlayerResourcePackStatusEvent.Status.SUCCESSFUL, switchPack)
             assertEquals(messages, log.messages.size)
-            assertNull(
-                plugin.onPlayerConfiguration(
-                    PlayerConfigurationEvent(player(UUID(0, 3).toString()), null)
-                )
-            )
+            assertNull(plugin.configure(player(UUID(0, 3).toString())))
             plugin.onDisconnect(
                 DisconnectEvent(first, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN)
             )
-            assertNotNull(
-                plugin.onPlayerConfiguration(
-                    PlayerConfigurationEvent(player(UUID(0, 3).toString()), null)
-                )
-            )
+            assertNotNull(plugin.configure(player(UUID(0, 3).toString())))
         } finally {
             plugin.onShutdown(ProxyShutdownEvent())
         }
@@ -766,8 +741,7 @@ class GroundsResourcePacksPluginTest {
             val client = clients.created.single()
             client.emit(readyState(optional, snapshot(optional)))
             val first = RecordingContinuation()
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
-                .execute(first)
+            requireNotNull(plugin.configure(old)).execute(first)
             download.advanceBy(12)
             assertEquals(1, first.resumes)
             assertEquals(0, kicks)
@@ -776,7 +750,7 @@ class GroundsResourcePacksPluginTest {
             gateway.emit(required)
             client.emit(readyState(required, snapshot(required, sequence = 2)))
             val unsafe = RecordingContinuation()
-            plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null))?.execute(unsafe)
+            plugin.configure(old)?.execute(unsafe)
             terminalStatus(events, old)
             assertEquals(
                 0,
@@ -788,10 +762,7 @@ class GroundsResourcePacksPluginTest {
 
             val replacement = player(old.uniqueId.toString())
             val current = RecordingContinuation()
-            requireNotNull(
-                    plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
-                )
-                .execute(current)
+            requireNotNull(plugin.configure(replacement)).execute(current)
             terminalStatus(events, old)
             assertEquals(0, current.resumes)
             terminalStatus(events, replacement)
@@ -814,7 +785,7 @@ class GroundsResourcePacksPluginTest {
         try {
             val client = clients.created.single()
             client.emit(readyState(optional, snapshot(optional)))
-            assertNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+            assertNotNull(plugin.configure(old))
             terminalStatus(events, old)
             client.emit(readyState(optional, snapshot(optional, sequence = 2)))
             plugin.onServerPostConnect(ServerPostConnectEvent(old, previousServer()))
@@ -823,7 +794,7 @@ class GroundsResourcePacksPluginTest {
             val required = optional.copy(required = true)
             gateway.emit(required)
             client.emit(readyState(required, snapshot(required, sequence = 3)))
-            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+            assertNull(plugin.configure(old))
             assertEquals(
                 1,
                 kicks,
@@ -854,13 +825,13 @@ class GroundsResourcePacksPluginTest {
         try {
             val client = clients.created.single()
             client.emit(readyState(required, snapshot(required)))
-            assertNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+            assertNotNull(plugin.configure(old))
             terminalStatus(events, old)
             client.emit(readyState(required, snapshot(required, sequence = 2)))
             plugin.onServerPostConnect(ServerPostConnectEvent(old, previousServer()))
             assertEquals(2, plugin.runtimeStatus().requested)
             download.advanceBy(12)
-            plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null))
+            plugin.configure(old)
             assertEquals(1, messages.size)
             assertTrue(messages.single().contains("did not load in time"))
             assertEquals(2, plugin.runtimeStatus().requested)
@@ -892,11 +863,10 @@ class GroundsResourcePacksPluginTest {
         try {
             clients.created.single().emit(readyState(configured, snapshot(configured)))
             val original = RecordingContinuation()
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
-                .execute(original)
+            requireNotNull(plugin.configure(old)).execute(original)
             download.advanceBy(12)
             val retry = RecordingContinuation()
-            val retryTask = plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null))
+            val retryTask = plugin.configure(old)
             assertNotNull(retryTask, "A failed disconnect must not admit another configuration")
             retryTask.execute(retry)
             assertEquals(2, attempts)
@@ -904,10 +874,7 @@ class GroundsResourcePacksPluginTest {
             assertEquals(0, retry.resumes)
             assertEquals(0, original.resumes)
             val duplicate = RecordingContinuation()
-            repeat(3) {
-                requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
-                    .execute(duplicate)
-            }
+            repeat(3) { requireNotNull(plugin.configure(old)).execute(duplicate) }
             assertEquals(2, attempts)
             assertEquals(0, duplicate.resumes)
             terminalStatus(events, old)
@@ -920,10 +887,7 @@ class GroundsResourcePacksPluginTest {
             assertEquals(0, duplicate.resumes)
             val successor = RecordingContinuation()
             val replacement = player(old.uniqueId.toString())
-            requireNotNull(
-                    plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
-                )
-                .execute(successor)
+            requireNotNull(plugin.configure(replacement)).execute(successor)
             terminalStatus(events, replacement)
             assertEquals(1, successor.resumes)
         } finally {
@@ -955,19 +919,14 @@ class GroundsResourcePacksPluginTest {
         try {
             clients.created.single().emit(readyState(configured, snapshot(configured)))
             val original = RecordingContinuation()
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
-                .execute(original)
+            requireNotNull(plugin.configure(old)).execute(original)
             download.advanceBy(12)
             val attached = RecordingContinuation()
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
-                .execute(attached)
+            requireNotNull(plugin.configure(old)).execute(attached)
             assertEquals(2, attempts)
 
             val successor = RecordingContinuation()
-            requireNotNull(
-                    plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
-                )
-                .execute(successor)
+            requireNotNull(plugin.configure(replacement)).execute(successor)
             terminalStatus(events, old)
             assertEquals(0, original.resumes)
             assertEquals(0, attached.resumes)
@@ -982,7 +941,7 @@ class GroundsResourcePacksPluginTest {
             }
             assertEquals(1, original.resumes)
             assertEquals(1, attached.resumes)
-            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+            assertNull(plugin.configure(old))
             assertEquals(2, plugin.runtimeStatus().requested)
             assertEquals(0, successor.resumes)
             terminalStatus(events, replacement)
@@ -1007,6 +966,7 @@ class GroundsResourcePacksPluginTest {
                 maxDisplacedDisconnects = 1,
             )
         plugin.onInitialize(ProxyInitializeEvent())
+        fun login(player: Player) = LoginEvent(player, null).also { fireSubscribed(plugin, it) }
         fun configure(player: Player): RecordingContinuation =
             RecordingContinuation().also {
                 requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(player, null)))
@@ -1021,26 +981,49 @@ class GroundsResourcePacksPluginTest {
         try {
             clients.created.single().emit(readyState(configured, snapshot(configured)))
             val first = closingPlayer(UUID(0, 1))
+            assertTrue(login(first).result.isAllowed)
             val firstOriginal = configure(first)
             download.advanceBy(12)
             val firstAttached = configure(first)
             val firstSuccessor = player(first.uniqueId.toString())
+            assertTrue(login(firstSuccessor).result.isAllowed)
             val successorWait = configure(firstSuccessor)
             terminalStatus(events, firstSuccessor)
             assertEquals(1, successorWait.resumes)
 
             val second = closingPlayer(UUID(0, 2))
+            assertTrue(login(second).result.isAllowed)
             val secondOriginal = configure(second)
             download.advanceBy(12)
             val secondAttached = configure(second)
-            val refusal = mutableListOf<String>()
-            val refused = player(second.uniqueId.toString(), disconnectMessage = { refusal += it })
-            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(refused, null)))
-            assertTrue(refusal.single().contains("proxy is busy"))
-            assertEquals(3, plugin.runtimeStatus().requested)
-            plugin.onDisconnect(
-                DisconnectEvent(refused, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN)
+            // The proxy may fail to enqueue the close. A denied login must never enter
+            // configuration.
+            var closeAttempts = 0
+            val refused =
+                player(second.uniqueId.toString()) {
+                    if (++closeAttempts == 1) error("disconnect failed before enqueue")
+                }
+            val refusedLogin = login(refused)
+            assertFalse(refusedLogin.result.isAllowed)
+            val reason = refusedLogin.result.reasonComponent.orElseThrow()
+            assertTrue(
+                PlainTextComponentSerializer.plainText().serialize(reason).contains("proxy is busy")
             )
+            assertFailsWith<IllegalStateException> { refused.disconnect(reason) }
+            refused.disconnect(reason)
+            repeat(2) {
+                plugin.onDisconnect(
+                    DisconnectEvent(refused, DisconnectEvent.LoginStatus.CANCELLED_BY_PROXY)
+                )
+            }
+            val persistentFailure =
+                player(second.uniqueId.toString()) { error("close enqueue rejected") }
+            val repeatedRefusal = login(persistentFailure)
+            assertFalse(repeatedRefusal.result.isAllowed)
+            assertFailsWith<IllegalStateException> {
+                persistentFailure.disconnect(repeatedRefusal.result.reasonComponent.orElseThrow())
+            }
+            assertEquals(3, plugin.runtimeStatus().requested)
             assertEquals(0, firstOriginal.resumes)
             assertEquals(0, firstAttached.resumes)
             assertEquals(0, secondOriginal.resumes)
@@ -1052,6 +1035,7 @@ class GroundsResourcePacksPluginTest {
             assertEquals(1, firstOriginal.resumes)
             assertEquals(1, firstAttached.resumes)
             val replacement = player(second.uniqueId.toString())
+            assertTrue(login(replacement).result.isAllowed)
             val replacementWait = configure(replacement)
             terminalStatus(events, second)
             assertEquals(0, replacementWait.resumes)
@@ -1063,6 +1047,55 @@ class GroundsResourcePacksPluginTest {
             assertEquals(0, replacementWait.resumes)
             terminalStatus(events, replacement)
             assertEquals(1, replacementWait.resumes)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun overlappingLoginsReserveCapacityBeforeConfigurationAndShutdownSettlesAdmittedWaits() {
+        val configured = settings().copy(downloadTimeoutSeconds = 12)
+        val clients = FakeClientFactory()
+        val download = FakeAdmissionDeadline()
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                downloadDeadline = download,
+                maxDisplacedDisconnects = 1,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            val id = UUID(0, 1).toString()
+            val old = player(id) { error("close enqueue rejected") }
+            val replacement = player(id)
+            fun login(player: Player) = LoginEvent(player, null).also(plugin::onLogin).result
+            assertTrue(login(old).isAllowed)
+            assertTrue(login(replacement).isAllowed)
+            assertFalse(login(player(id)).isAllowed)
+
+            fun configuration(player: Player) =
+                RecordingContinuation().also {
+                    requireNotNull(
+                            plugin.onPlayerConfiguration(PlayerConfigurationEvent(player, null))
+                        )
+                        .execute(it)
+                }
+            val original = configuration(old)
+            download.advanceBy(12)
+            val attached = configuration(old)
+            val successor = configuration(replacement)
+            assertEquals(
+                listOf(0, 0, 0),
+                listOf(original.resumes, attached.resumes, successor.resumes),
+            )
+            plugin.onShutdown(ProxyShutdownEvent())
+            plugin.onDisconnect(DisconnectEvent(old, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN))
+            assertEquals(
+                listOf(1, 1, 1),
+                listOf(original.resumes, attached.resumes, successor.resumes),
+            )
         } finally {
             plugin.onShutdown(ProxyShutdownEvent())
         }
@@ -1089,13 +1122,11 @@ class GroundsResourcePacksPluginTest {
         try {
             clients.created.single().emit(readyState(configured, snapshot(configured)))
             val original = RecordingContinuation()
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-                .execute(original)
+            requireNotNull(plugin.configure(online)).execute(original)
             download.advanceBy(12)
 
             val retry = RecordingContinuation()
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-                .execute(retry)
+            requireNotNull(plugin.configure(online)).execute(retry)
             download.advanceBy(360)
             assertEquals(2, attempts)
             assertEquals(0, original.resumes)
@@ -1134,8 +1165,7 @@ class GroundsResourcePacksPluginTest {
         plugin.onInitialize(ProxyInitializeEvent())
         try {
             clients.created.single().emit(readyState(configured, snapshot(configured)))
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-                .execute(continuation)
+            requireNotNull(plugin.configure(online)).execute(continuation)
             download.advanceBy(12)
             assertEquals(listOf("disconnect.disconnected"), messages)
             assertEquals(1, continuation.resumes)
@@ -1165,8 +1195,7 @@ class GroundsResourcePacksPluginTest {
         plugin.onInitialize(ProxyInitializeEvent())
         try {
             val continuation = RecordingContinuation()
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-                .execute(continuation)
+            requireNotNull(plugin.configure(online)).execute(continuation)
             clients.created.single().emit(readyState(configured, snapshot(configured)))
             assertEquals(0, kicks)
             assertEquals(0, continuation.resumes)
@@ -1423,7 +1452,7 @@ class GroundsResourcePacksPluginTest {
         plugin.onInitialize(ProxyInitializeEvent())
         val client = clients.created.single()
         client.emit(readyState(initial, snapshot(initial)))
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        plugin.configure(online)
 
         gateway.emit(initial.copy(prompt = "second"))
         gateway.emit(initial.copy(prompt = "second", required = false))
@@ -1491,7 +1520,7 @@ class GroundsResourcePacksPluginTest {
         plugin.onInitialize(ProxyInitializeEvent())
         val client = clients.created.single()
         client.emit(readyState(initial, snapshot(initial)))
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        plugin.configure(online)
         terminalStatus(events, online)
         sent.clear()
 
@@ -1709,7 +1738,7 @@ class GroundsResourcePacksPluginTest {
         clients.created
             .single()
             .emit(degradedState(initial, fallback).copy(lastError = "token=do-not-log offline"))
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        plugin.configure(online)
         val statusListener = events.registered.single().second as ResourcePackStatusListener
         statusListener.onStatus(
             PlayerResourcePackStatusEvent(
@@ -1765,7 +1794,7 @@ class GroundsResourcePacksPluginTest {
         plugin.onInitialize(ProxyInitializeEvent())
         val client = clients.created.single()
         client.emit(readyState(initial, snapshot(initial, sequence = 1, packs = listOf(oldPack))))
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        plugin.configure(online)
         val listener = events.registered.single().second as ResourcePackStatusListener
         gateway.emit(changed)
         client.emit(readyState(changed, snapshot(changed, sequence = 2, packs = listOf(newPack))))
@@ -1806,7 +1835,7 @@ class GroundsResourcePacksPluginTest {
         plugin.onInitialize(ProxyInitializeEvent())
         val client = clients.created.single()
         client.emit(readyState(initial, snapshot(initial, sequence = 1, packs = listOf(samePack))))
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        plugin.configure(online)
         val listener = events.registered.single().second as ResourcePackStatusListener
         listener.onStatus(
             PlayerResourcePackStatusEvent(
@@ -1907,8 +1936,7 @@ class GroundsResourcePacksPluginTest {
         val client = clients.created.single()
         deadline.onSchedule = { client.emit(readyState(initial, snapshot(initial))) }
 
-        val task =
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
+        val task = requireNotNull(plugin.configure(online))
         var resumed = false
         task.execute(
             object : Continuation {
@@ -1948,8 +1976,7 @@ class GroundsResourcePacksPluginTest {
             )
         plugin.onInitialize(ProxyInitializeEvent())
         val continuation = RecordingContinuation()
-        requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-            .execute(continuation)
+        requireNotNull(plugin.configure(online)).execute(continuation)
         assertEquals(0, continuation.resumes)
         assertEquals(emptyList(), sent)
 
@@ -1983,8 +2010,7 @@ class GroundsResourcePacksPluginTest {
             val client = clients.created.single()
             val lateCallback = client.captureListener()
             val continuation = RecordingContinuation()
-            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-                .execute(continuation)
+            requireNotNull(plugin.configure(online)).execute(continuation)
             assertEquals(0, continuation.resumes)
 
             if (shutdown) plugin.onShutdown(ProxyShutdownEvent())
@@ -2034,11 +2060,9 @@ class GroundsResourcePacksPluginTest {
         plugin.onInitialize(ProxyInitializeEvent())
         val query = requireNotNull(registry.query)
         val oldContinuation = RecordingContinuation()
-        requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
-            .execute(oldContinuation)
+        requireNotNull(plugin.configure(old)).execute(oldContinuation)
         val replacementContinuation = RecordingContinuation()
-        requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null)))
-            .execute(replacementContinuation)
+        requireNotNull(plugin.configure(replacement)).execute(replacementContinuation)
         assertEquals(1, oldContinuation.resumes)
         assertTrue(deadline.entries[0].cancelled)
 
@@ -2111,7 +2135,7 @@ class GroundsResourcePacksPluginTest {
                     snapshot(initial, packs = listOf(resolvedPack(role = "platform"))),
                 )
             )
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null))
+        plugin.configure(old)
         blockEligibility.set(true)
         val executor = Executors.newFixedThreadPool(2)
         try {
@@ -2121,7 +2145,7 @@ class GroundsResourcePacksPluginTest {
             val replacementLogin =
                 executor.submit {
                     replacementStarted.countDown()
-                    plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
+                    plugin.configure(replacement)
                 }
             assertTrue(replacementStarted.await(1, TimeUnit.SECONDS))
             releaseEligibility.countDown()
@@ -2157,15 +2181,13 @@ class GroundsResourcePacksPluginTest {
             )
         plugin.onInitialize(ProxyInitializeEvent())
 
-        assertFailsWith<IllegalStateException> {
-            plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
-        }
+        assertFailsWith<IllegalStateException> { plugin.configure(online) }
         clients.created.single().emit(readyState(initial, snapshot(initial)))
         assertEquals(emptyList(), sent)
         deadline.throwOnSchedule = false
-        assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
+        assertNull(plugin.configure(online))
         val replacement = player(online.uniqueId.toString())
-        val eventsTask = plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
+        val eventsTask = plugin.configure(replacement)
         assertEquals(listOf(replacement), sent)
         assertTrue(eventsTask != null)
     }
@@ -2191,15 +2213,10 @@ class GroundsResourcePacksPluginTest {
         val continuation = RecordingContinuation()
         deadline.onSchedule = {
             deadline.onSchedule = null
-            requireNotNull(
-                    plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
-                )
-                .execute(continuation)
+            requireNotNull(plugin.configure(replacement)).execute(continuation)
             error("old schedule failed after replacement")
         }
-        assertFailsWith<IllegalStateException> {
-            plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null))
-        }
+        assertFailsWith<IllegalStateException> { plugin.configure(old) }
         assertFalse(deadline.entries[1].cancelled)
         assertEquals(0, continuation.resumes)
         deadline.invoke(0)
@@ -2227,8 +2244,7 @@ class GroundsResourcePacksPluginTest {
         val client = clients.created.single()
         client.emit(readyState(initial, snapshot(initial)))
         val continuation = RecordingContinuation()
-        requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-            .execute(continuation)
+        requireNotNull(plugin.configure(online)).execute(continuation)
         val previous =
             Proxy.newProxyInstance(
                 com.velocitypowered.api.proxy.server.RegisteredServer::class.java.classLoader,
@@ -2280,7 +2296,7 @@ class GroundsResourcePacksPluginTest {
         client.emit(
             readyState(initial, snapshot(initial, packs = listOf(resolvedPack(role = "platform"))))
         )
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        plugin.configure(online)
         assertFalse(bridge.snapshots.last().second.ready)
         terminalStatus(events, online)
         assertTrue(bridge.snapshots.last().second.ready)
@@ -2345,12 +2361,12 @@ class GroundsResourcePacksPluginTest {
                     snapshot(initial, packs = listOf(resolvedPack(role = "platform"))),
                 )
             )
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null))
+        plugin.configure(old)
         terminalStatus(events, old)
         assertTrue(dialogue.snapshots.last().second.ready)
         onChatSend = {
             onChatSend = {}
-            plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
+            plugin.configure(replacement)
             terminalStatus(events, replacement)
         }
         plugin.onDisconnect(DisconnectEvent(old, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN))
@@ -2395,12 +2411,12 @@ class GroundsResourcePacksPluginTest {
                     snapshot(initial, packs = listOf(resolvedPack(role = "platform"))),
                 )
             )
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null))
+        plugin.configure(old)
         terminalStatus(events, old)
         assertTrue(sidebar.snapshots.last().second.ready)
         onChatSend = {
             onChatSend = {}
-            plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
+            plugin.configure(replacement)
             terminalStatus(events, replacement)
         }
         plugin.onDisconnect(DisconnectEvent(old, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN))
@@ -2454,8 +2470,7 @@ class GroundsResourcePacksPluginTest {
         try {
             fun configure(player: Player): RecordingContinuation {
                 val continuation = RecordingContinuation()
-                requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(player, null)))
-                    .execute(continuation)
+                requireNotNull(plugin.configure(player)).execute(continuation)
                 return continuation
             }
             val packs = readyState(initial, snapshot(initial))
@@ -2521,8 +2536,7 @@ class GroundsResourcePacksPluginTest {
         plugin.onInitialize(ProxyInitializeEvent())
         clients.created.single().emit(readyState(initial, snapshot(initial)))
         val continuation = RecordingContinuation()
-        requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-            .execute(continuation)
+        requireNotNull(plugin.configure(online)).execute(continuation)
         gateway.emit(initial.copy(enabled = false))
         terminalStatus(events, online)
         assertEquals(1, continuation.resumes)
@@ -2551,14 +2565,11 @@ class GroundsResourcePacksPluginTest {
             )
         plugin.onInitialize(ProxyInitializeEvent())
         val latestContinuation = RecordingContinuation()
-        requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(first, null)))
+        requireNotNull(plugin.configure(first))
             .execute(
                 object : Continuation {
                     override fun resume() {
-                        requireNotNull(
-                                plugin.onPlayerConfiguration(PlayerConfigurationEvent(latest, null))
-                            )
-                            .execute(latestContinuation)
+                        requireNotNull(plugin.configure(latest)).execute(latestContinuation)
                     }
 
                     override fun resumeWithException(exception: Throwable) {
@@ -2567,9 +2578,7 @@ class GroundsResourcePacksPluginTest {
                 }
             )
         val outerContinuation = RecordingContinuation()
-        plugin
-            .onPlayerConfiguration(PlayerConfigurationEvent(outer, null))
-            ?.execute(outerContinuation)
+        plugin.configure(outer)?.execute(outerContinuation)
         clients.created.single().emit(readyState(initial, snapshot(initial)))
         assertEquals(listOf(latest), sent)
         assertEquals(0, latestContinuation.resumes)
@@ -2596,16 +2605,19 @@ class GroundsResourcePacksPluginTest {
         plugin.onInitialize(ProxyInitializeEvent())
         val lateCallback = clients.created.single().captureListener()
         var shutdown = false
+        var inConfiguration = false
         val online =
             player(
                 "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
                 identified = {
-                    if (!shutdown) {
+                    if (inConfiguration && !shutdown) {
                         shutdown = true
                         plugin.onShutdown(ProxyShutdownEvent())
                     }
                 },
             )
+        plugin.onLogin(LoginEvent(online, null))
+        inConfiguration = true
         assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
         assertTrue(shutdown)
         assertEquals(emptyList(), deadline.entries)
@@ -2634,8 +2646,7 @@ class GroundsResourcePacksPluginTest {
             )
         plugin.onInitialize(ProxyInitializeEvent())
         val continuation = RecordingContinuation()
-        requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
-            .execute(continuation)
+        requireNotNull(plugin.configure(online)).execute(continuation)
         val client = clients.created.single()
         client.emit(readyState(initial, snapshot(initial)))
         assertEquals(1, attempts)
@@ -2646,8 +2657,7 @@ class GroundsResourcePacksPluginTest {
         assertEquals(1, attempts)
         val replacement = player(online.uniqueId.toString())
         val successor = RecordingContinuation()
-        requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null)))
-            .execute(successor)
+        requireNotNull(plugin.configure(replacement)).execute(successor)
         terminalStatus(events, online)
         assertEquals(2, attempts)
         assertEquals(0, successor.resumes)
@@ -2679,11 +2689,10 @@ class GroundsResourcePacksPluginTest {
             )
         plugin.onInitialize(ProxyInitializeEvent())
         clients.created.single().emit(readyState(initial, snapshot(initial)))
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(first, null))
+        plugin.configure(first)
         terminalStatus(events, first)
         val continuation = RecordingContinuation()
-        requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null)))
-            .execute(continuation)
+        requireNotNull(plugin.configure(replacement)).execute(continuation)
         assertEquals(listOf(first, replacement), sent)
         assertEquals(0, continuation.resumes)
         terminalStatus(events, first)
@@ -2710,9 +2719,9 @@ class GroundsResourcePacksPluginTest {
         plugin.onInitialize(ProxyInitializeEvent())
         val client = clients.created.single()
         client.emit(readyState(initial, snapshot(initial)))
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(first, null))
+        plugin.configure(first)
         terminalStatus(events, first)
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
+        plugin.configure(replacement)
         terminalStatus(events, replacement)
         sent.clear()
         client.emit(readyState(initial, snapshot(initial, sequence = 2)))
@@ -2767,7 +2776,7 @@ class GroundsResourcePacksPluginTest {
                 override fun send(player: Player, snapshot: PlayerChatStyleSnapshot) {
                     if (reconnect && player === old && !snapshot.ready) {
                         reconnect = false
-                        instance.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
+                        instance.configure(replacement)
                         terminalStatus(events, replacement)
                     }
                 }
@@ -2797,7 +2806,7 @@ class GroundsResourcePacksPluginTest {
                     snapshot(initial, packs = listOf(resolvedPack(role = "platform"))),
                 )
             )
-        instance.onPlayerConfiguration(PlayerConfigurationEvent(old, null))
+        instance.configure(old)
         terminalStatus(events, old)
         assertTrue(query!!.appearanceOf(old.uniqueId).ready)
         reconnect = true
@@ -2841,7 +2850,7 @@ class GroundsResourcePacksPluginTest {
                     snapshot(initial, packs = listOf(resolvedPack(role = "platform"))),
                 )
             )
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        plugin.configure(online)
         assertFalse(badgeQuery.systemBadgesReady(online.uniqueId))
 
         terminalStatus(events, online)
@@ -2904,7 +2913,7 @@ class GroundsResourcePacksPluginTest {
                     snapshot(initial, packs = listOf(resolvedPack(role = "platform"))),
                 )
             )
-        plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null))
+        plugin.configure(online)
         terminalStatus(events, online)
         sent.clear()
 
@@ -2939,6 +2948,17 @@ class GroundsResourcePacksPluginTest {
             ),
         )
         assertTrue(sent.isEmpty())
+    }
+
+    private val seenConnections = Collections.newSetFromMap(IdentityHashMap<Player, Boolean>())
+
+    private fun GroundsResourcePacksPlugin.configure(player: Player): EventTask? {
+        if (synchronized(seenConnections) { seenConnections.add(player) }) {
+            val login = LoginEvent(player, null)
+            onLogin(login)
+            check(login.result.isAllowed)
+        }
+        return onPlayerConfiguration(PlayerConfigurationEvent(player, null))
     }
 
     private fun plugin(
