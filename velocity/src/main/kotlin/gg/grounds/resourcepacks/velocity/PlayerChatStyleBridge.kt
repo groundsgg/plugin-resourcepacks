@@ -34,6 +34,8 @@ internal interface PlayerChatStyleBridge {
     fun unregister()
 
     fun send(player: Player, snapshot: PlayerChatStyleSnapshot)
+
+    fun sendTo(server: ServerConnection, player: Player, snapshot: PlayerChatStyleSnapshot)
 }
 
 internal class VelocityPlayerChatStyleBridge(
@@ -68,9 +70,17 @@ internal class VelocityPlayerChatStyleBridge(
     }
 
     override fun send(player: Player, snapshot: PlayerChatStyleSnapshot) {
+        val server = currentServer(player) ?: return
+        sendTo(server, player, snapshot)
+    }
+
+    override fun sendTo(
+        server: ServerConnection,
+        player: Player,
+        snapshot: PlayerChatStyleSnapshot,
+    ) {
         synchronized(lifecycle) {
             if (!active) return
-            val server = currentServer(player) ?: return
             val payload = encode(player.uniqueId, snapshot)
             try {
                 server.sendPluginMessage(identifier, payload)
@@ -91,4 +101,10 @@ internal object NoopPlayerChatStyleBridge : PlayerChatStyleBridge {
     override fun unregister() = Unit
 
     override fun send(player: Player, snapshot: PlayerChatStyleSnapshot) = Unit
+
+    override fun sendTo(
+        server: ServerConnection,
+        player: Player,
+        snapshot: PlayerChatStyleSnapshot,
+    ) = Unit
 }

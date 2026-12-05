@@ -8,12 +8,14 @@ import com.velocitypowered.api.event.connection.PluginMessageEvent
 import com.velocitypowered.api.event.player.PlayerResourcePackStatusEvent
 import com.velocitypowered.api.event.player.ServerPostConnectEvent
 import com.velocitypowered.api.event.player.configuration.PlayerConfigurationEvent
+import com.velocitypowered.api.event.player.configuration.PlayerFinishConfigurationEvent
 import com.velocitypowered.api.event.proxy.ProxyInitializeEvent
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent
 import com.velocitypowered.api.plugin.Dependency
 import com.velocitypowered.api.plugin.Plugin
 import com.velocitypowered.api.plugin.annotation.DataDirectory
 import com.velocitypowered.api.proxy.ProxyServer
+import com.velocitypowered.api.proxy.ServerConnection
 import gg.grounds.config.ConfigStartupMode
 import gg.grounds.generated.BuildInfo
 import gg.grounds.i18n.Translations
@@ -395,6 +397,15 @@ internal constructor(
     }
 
     @Subscribe
+    fun onPlayerFinishConfiguration(event: PlayerFinishConfigurationEvent) {
+        if (stopped.get()) return
+        val target = event.server()
+        // This event is awaited before the client acknowledges configuration. Send directly to
+        // the pending backend: player.currentServer may still identify the previous game.
+        publishChatStyle(event.player(), target)
+    }
+
+    @Subscribe
     fun onServerPostConnect(event: ServerPostConnectEvent) {
         val initial = synchronized(deadlines) { initialDeadlines[event.player.uniqueId] }
         if (
@@ -464,18 +475,24 @@ internal constructor(
         state.set(closedState())
     }
 
-    private fun publishChatStyle(player: com.velocitypowered.api.proxy.Player) {
-        publishDialogueStyle(player)
+    private fun publishChatStyle(
+        player: com.velocitypowered.api.proxy.Player,
+        target: ServerConnection? = null,
+    ) {
+        publishDialogueStyle(player, target)
         val snapshot = captureChatStyle(player) ?: return
-        chatStyleBridge.send(player, snapshot)
-        publishSidebarStyle(player)
-        publishSystemBadgeStyle(player)
+        sendStyle(chatStyleBridge, player, snapshot, target)
+        publishSidebarStyle(player, target)
+        publishSystemBadgeStyle(player, target)
     }
 
     private fun isBadgeClient(playerId: java.util.UUID): Boolean =
         appearanceProtocol(playerId) != null && platformLookup.isBedrock(playerId) == false
 
-    private fun publishSystemBadgeStyle(player: com.velocitypowered.api.proxy.Player) {
+    private fun publishSystemBadgeStyle(
+        player: com.velocitypowered.api.proxy.Player,
+        target: ServerConnection? = null,
+    ) {
         val snapshot =
             synchronized(deadlines) {
                 if (stopped.get() || initialDeadlines[player.uniqueId]?.player !== player)
@@ -484,10 +501,13 @@ internal constructor(
                     isBadgeClient(player.uniqueId)
                 }
             } ?: return
-        systemBadgeStyleBridge.send(player, snapshot)
+        sendStyle(systemBadgeStyleBridge, player, snapshot, target)
     }
 
-    private fun publishSidebarStyle(player: com.velocitypowered.api.proxy.Player) {
+    private fun publishSidebarStyle(
+        player: com.velocitypowered.api.proxy.Player,
+        target: ServerConnection? = null,
+    ) {
         val snapshot =
             synchronized(deadlines) {
                 if (stopped.get() || initialDeadlines[player.uniqueId]?.player !== player)
@@ -499,10 +519,13 @@ internal constructor(
                     )
                 }
             } ?: return
-        sidebarStyleBridge.send(player, snapshot)
+        sendStyle(sidebarStyleBridge, player, snapshot, target)
     }
 
-    private fun publishDialogueStyle(player: com.velocitypowered.api.proxy.Player) {
+    private fun publishDialogueStyle(
+        player: com.velocitypowered.api.proxy.Player,
+        target: ServerConnection? = null,
+    ) {
         val snapshot =
             synchronized(deadlines) {
                 if (stopped.get() || initialDeadlines[player.uniqueId]?.player !== player)
@@ -514,7 +537,17 @@ internal constructor(
                     )
                 }
             } ?: return
-        dialogueStyleBridge.send(player, snapshot)
+        sendStyle(dialogueStyleBridge, player, snapshot, target)
+    }
+
+    private fun sendStyle(
+        bridge: PlayerChatStyleBridge,
+        player: com.velocitypowered.api.proxy.Player,
+        snapshot: PlayerChatStyleSnapshot,
+        target: ServerConnection?,
+    ) {
+        if (target == null) bridge.send(player, snapshot)
+        else bridge.sendTo(target, player, snapshot)
     }
 
     private fun captureChatStyle(
