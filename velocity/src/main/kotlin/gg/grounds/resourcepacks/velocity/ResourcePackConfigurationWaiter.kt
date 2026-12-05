@@ -92,6 +92,13 @@ internal class ResourcePackConfigurationWaiter {
             ?.complete(null)
     }
 
+    fun detach(playerId: UUID, completion: CompletableFuture<Void>): Boolean =
+        synchronized(monitor) {
+            if (pending[playerId]?.completion !== completion) return@synchronized false
+            pending.remove(playerId)
+            true
+        }
+
     fun isPending(playerId: UUID, completion: CompletableFuture<Void>): Boolean =
         synchronized(monitor) { pending[playerId]?.completion === completion }
 
