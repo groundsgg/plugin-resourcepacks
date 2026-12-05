@@ -870,6 +870,144 @@ class GroundsResourcePacksPluginTest {
     }
 
     @Test
+    fun failedDisconnectIsRetriedWithoutLettingRequiredConfigurationContinue() {
+        val configured = settings().copy(downloadTimeoutSeconds = 12)
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val download = FakeAdmissionDeadline()
+        val messages = mutableListOf<String>()
+        var attempts = 0
+        val old =
+            player(UUID(0, 1).toString(), disconnectMessage = { messages += it }) {
+                if (++attempts == 1) error("disconnect failed before enqueue")
+            }
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                events = events,
+                downloadDeadline = download,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            val original = RecordingContinuation()
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+                .execute(original)
+            download.advanceBy(12)
+            val retry = RecordingContinuation()
+            val retryTask = plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null))
+            assertNotNull(retryTask, "A failed disconnect must not admit another configuration")
+            retryTask.execute(retry)
+            assertEquals(2, attempts)
+            assertEquals(1, messages.size)
+            assertEquals(0, retry.resumes)
+            assertEquals(0, original.resumes)
+            val duplicate = RecordingContinuation()
+            repeat(3) {
+                requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+                    .execute(duplicate)
+            }
+            assertEquals(2, attempts)
+            assertEquals(0, duplicate.resumes)
+            terminalStatus(events, old)
+            assertEquals(0, retry.resumes)
+            assertEquals(1, plugin.runtimeStatus().requested)
+
+            plugin.onDisconnect(DisconnectEvent(old, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN))
+            assertEquals(1, original.resumes)
+            assertEquals(1, retry.resumes)
+            assertEquals(0, duplicate.resumes)
+            val successor = RecordingContinuation()
+            val replacement = player(old.uniqueId.toString())
+            requireNotNull(
+                    plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
+                )
+                .execute(successor)
+            terminalStatus(events, replacement)
+            assertEquals(1, successor.resumes)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun failedDisconnectRetryKeepsConfigurationClosedWithoutMoreAttempts() {
+        val configured = settings().copy(downloadTimeoutSeconds = 12)
+        val clients = FakeClientFactory()
+        val download = FakeAdmissionDeadline()
+        var attempts = 0
+        val online =
+            player(UUID(0, 1).toString()) {
+                attempts++
+                error("disconnect failed before enqueue")
+            }
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                downloadDeadline = download,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            val original = RecordingContinuation()
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
+                .execute(original)
+            download.advanceBy(12)
+
+            val retry = RecordingContinuation()
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
+                .execute(retry)
+            download.advanceBy(360)
+            assertEquals(2, attempts)
+            assertEquals(0, original.resumes)
+            assertEquals(0, retry.resumes)
+            plugin.onDisconnect(
+                DisconnectEvent(online, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN)
+            )
+            assertEquals(1, original.resumes)
+            assertEquals(1, retry.resumes)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun failedDisconnectMessageRenderingUsesClientTranslation() {
+        val configured = settings().copy(downloadTimeoutSeconds = 12)
+        val clients = FakeClientFactory()
+        val download = FakeAdmissionDeadline()
+        val continuation = RecordingContinuation()
+        val messages = mutableListOf<String>()
+        val online =
+            player(
+                UUID(0, 1).toString(),
+                localeLookup = { error("locale lookup failed") },
+                disconnectMessage = { messages += it },
+            ) {
+                assertEquals(0, continuation.resumes)
+            }
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                downloadDeadline = download,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(online, null)))
+                .execute(continuation)
+            download.advanceBy(12)
+            assertEquals(listOf("disconnect.disconnected"), messages)
+            assertEquals(1, continuation.resumes)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
     fun snapshotDeadlineCannotAbortAnAlreadyReservedOffer() {
         val configured = settings()
         val clients = FakeClientFactory()

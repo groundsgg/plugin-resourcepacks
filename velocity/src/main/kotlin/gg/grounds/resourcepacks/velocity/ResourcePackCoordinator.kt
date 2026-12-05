@@ -6,6 +6,7 @@ import gg.grounds.resourcepacks.client.PackSetClientState
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
+import net.kyori.adventure.text.Component
 
 fun interface PackSender {
     fun send(player: Player, request: net.kyori.adventure.resource.ResourcePackRequest)
@@ -24,6 +25,16 @@ internal class InitialDeliverySession
 internal constructor(val player: Player, val configuration: CompletableFuture<Void>? = null) {
     @Volatile var disconnectQueued: CompletableFuture<Void>? = null
     val disconnectStarted = AtomicBoolean(false)
+    val disconnectRetryAvailable = AtomicBoolean(false)
+    val disconnectWaiterAttached = AtomicBoolean(false)
+    var disconnectReason: Component? = null
+
+    fun completeDisconnect() {
+        disconnectQueued?.let { queued ->
+            queued.complete(null)
+            configuration?.complete(null)
+        }
+    }
 }
 
 internal fun interface ResourcePackDeliveryObserver {
@@ -256,6 +267,9 @@ internal class ResourcePackCoordinator(
             closeSessionLocked(playerId, session)
             true
         }
+
+    fun ownsSession(playerId: UUID, session: InitialDeliverySession): Boolean =
+        synchronized(delivery) { sessionFor(playerId) === session }
 
     fun closeSession(playerId: UUID, session: InitialDeliverySession): CompletableFuture<Void>? =
         synchronized(delivery) {

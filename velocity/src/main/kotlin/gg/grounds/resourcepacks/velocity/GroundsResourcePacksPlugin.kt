@@ -14,6 +14,7 @@ import com.velocitypowered.api.event.proxy.ProxyShutdownEvent
 import com.velocitypowered.api.plugin.Dependency
 import com.velocitypowered.api.plugin.Plugin
 import com.velocitypowered.api.plugin.annotation.DataDirectory
+import com.velocitypowered.api.proxy.Player
 import com.velocitypowered.api.proxy.ProxyServer
 import com.velocitypowered.api.proxy.ServerConnection
 import gg.grounds.config.ConfigStartupMode
@@ -30,6 +31,7 @@ import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import net.kyori.adventure.text.Component
 import org.slf4j.Logger
 
 @Plugin(
@@ -375,15 +377,8 @@ internal constructor(
                 InitialPackDelivery.REJECTED -> rejectInitialAdmission(playerId, session)
                 InitialPackDelivery.SEND_FAILED ->
                     abortInitial(playerId, session, ResourcePacksMessage.PACKS_UNAVAILABLE)
-                InitialPackDelivery.EXISTING_SESSION -> {
-                    val existing =
-                        synchronized(deadlines) {
-                            initialDeadlines[playerId]
-                                ?.takeIf { it.player === event.player() }
-                                ?.let { it.session.disconnectQueued ?: it.completion }
-                        }
-                    return existing?.takeUnless { it.isDone }?.let(EventTask::resumeWhenComplete)
-                }
+                InitialPackDelivery.EXISTING_SESSION ->
+                    return existingConfigurationTask(playerId, event.player())
             }
         } catch (failure: Throwable) {
             if (registered) abortInitial(playerId, session, ResourcePacksMessage.PACKS_UNAVAILABLE)
@@ -395,15 +390,52 @@ internal constructor(
                 previous?.let { wait ->
                     val closing = previousDisconnect
                     if (closing == null) wait.complete(null)
-                    else
-                        closing.whenComplete { _, failure ->
-                            if (failure == null) wait.complete(null)
-                            else wait.completeExceptionally(failure)
-                        }
+                    else closing.thenRun { wait.complete(null) }
                 }
             }
         }
         return if (completion.isDone) null else EventTask.resumeWhenComplete(completion)
+    }
+
+    private fun existingConfigurationTask(playerId: java.util.UUID, player: Player): EventTask? {
+        val existing =
+            synchronized(deadlines) { initialDeadlines[playerId]?.takeIf { it.player === player } }
+                ?: return null
+        val session = existing.session
+        val closing =
+            session.disconnectQueued
+                ?: return existing.completion
+                    .takeUnless { it.isDone }
+                    ?.let(EventTask::resumeWhenComplete)
+        if (closing.isDone) return null
+        retryDisconnect(playerId, session)
+        // A closing connection needs at most one continuation in addition to the original wait.
+        return EventTask.withContinuation { continuation ->
+            if (closing.isDone) continuation.resume()
+            else if (session.disconnectWaiterAttached.compareAndSet(false, true))
+                closing.thenRun(continuation::resume)
+        }
+    }
+
+    private fun retryDisconnect(playerId: java.util.UUID, session: InitialDeliverySession) {
+        if (
+            !session.disconnectRetryAvailable.get() ||
+                !coordinator.ownsSession(playerId, session) ||
+                !session.disconnectRetryAvailable.compareAndSet(true, false)
+        )
+            return
+        try {
+            if (session.player.isActive) {
+                // After a failed enqueue, release the configuration only on DisconnectEvent.
+                session.player.disconnect(
+                    session.disconnectReason ?: Component.translatable("disconnect.disconnected")
+                )
+            }
+        } catch (failure: Exception) {
+            log.warn(
+                "Resource-pack disconnect failed (attempt=retry, errorType=${failure.javaClass.simpleName})"
+            )
+        }
     }
 
     @Subscribe
@@ -428,7 +460,7 @@ internal constructor(
             disconnected.initial.handle?.close()
         } finally {
             configurationWaiter.forget(event.player.uniqueId, disconnected.initial.completion)
-            disconnected.initial.session.disconnectQueued?.complete(null)
+            disconnected.initial.session.completeDisconnect()
         }
         disconnected.dialogueAppearance?.let { dialogueStyleBridge.send(event.player, it) }
         disconnected.appearance?.let { chatStyleBridge.send(event.player, it) }
@@ -498,7 +530,7 @@ internal constructor(
             }
         abandoned.forEach {
             it.handle?.close()
-            it.session.disconnectQueued?.complete(null)
+            it.session.completeDisconnect()
         }
         configurationWaiter.clear()
         synchronized(lifecycle) {
@@ -771,8 +803,7 @@ internal constructor(
         session: InitialDeliverySession,
         message: ResourcePacksMessage,
     ) {
-        val queued =
-            coordinator.closeSession(playerId, session) ?: session.disconnectQueued ?: return
+        coordinator.closeSession(playerId, session) ?: session.disconnectQueued ?: return
         if (stopped.get() || !session.disconnectStarted.compareAndSet(false, true)) return
         val initial =
             synchronized(deadlines) {
@@ -788,14 +819,25 @@ internal constructor(
                     }
             }
         initial?.handle?.close()
+        val reason =
+            try {
+                messages.render(message, session.player)
+            } catch (_: Exception) {
+                log.warn(
+                    "Resource-pack disconnect message could not be rendered (messageKey=${message.id})"
+                )
+                Component.translatable("disconnect.disconnected")
+            }
+        session.disconnectReason = reason
         try {
-            session.player.disconnect(messages.render(message, session.player))
-            queued.complete(null)
-            session.configuration?.complete(null)
-        } catch (failure: Throwable) {
-            queued.completeExceptionally(failure)
-            session.configuration?.completeExceptionally(failure)
-            throw failure
+            session.player.disconnect(reason)
+            session.completeDisconnect()
+        } catch (failure: Exception) {
+            session.disconnectRetryAvailable.set(true)
+            log.warn(
+                "Resource-pack disconnect failed (attempt=initial, errorType=${failure.javaClass.simpleName})"
+            )
+            retryDisconnect(playerId, session)
         }
     }
 
