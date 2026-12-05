@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.2](https://github.com/groundsgg/plugin-resourcepacks/compare/v1.4.1...v1.4.2) (2026-12-05)
+
+
+### Bug Fixes
+
+* forward pack readiness before backend spawn ([#47](https://github.com/groundsgg/plugin-resourcepacks/issues/47)) ([f8875d3](https://github.com/groundsgg/plugin-resourcepacks/commit/f8875d390f68dffa82283fccbe71b041a3b0a1ff))
+
 ## [1.4.1](https://github.com/groundsgg/plugin-resourcepacks/compare/v1.4.0...v1.4.1) (2026-11-28)
 
 
