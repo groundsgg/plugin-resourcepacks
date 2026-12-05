@@ -216,6 +216,7 @@ internal fun player(
     locale: java.util.Locale = java.util.Locale.ENGLISH,
     disconnectMessage: (String) -> Unit = {},
     localeLookup: () -> java.util.Locale = { locale },
+    active: () -> Boolean = { true },
     disconnected: () -> Unit = {},
 ): Player {
     val id = UUID.fromString(uuid)
@@ -238,7 +239,7 @@ internal fun player(
                 null
             }
             "identity" -> net.kyori.adventure.identity.Identity.identity(id)
-            "isActive" -> true
+            "isActive" -> active()
             "getEffectiveLocale" -> localeLookup()
             "get" ->
                 if (args?.singleOrNull() == net.kyori.adventure.identity.Identity.LOCALE)

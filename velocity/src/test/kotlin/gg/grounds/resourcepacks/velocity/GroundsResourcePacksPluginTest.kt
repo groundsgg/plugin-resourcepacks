@@ -932,6 +932,143 @@ class GroundsResourcePacksPluginTest {
     }
 
     @Test
+    fun replacedPlayerDisconnectCompletesOnlyTheOldPhysicalConfiguration() {
+        val configured = settings().copy(downloadTimeoutSeconds = 12)
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val download = FakeAdmissionDeadline()
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                events = events,
+                downloadDeadline = download,
+            )
+        var attempts = 0
+        var oldActive = true
+        val old =
+            player(UUID(0, 1).toString(), active = { oldActive }) {
+                if (++attempts == 1) error("disconnect failed before enqueue")
+            }
+        val replacement = player(old.uniqueId.toString())
+        plugin.onInitialize(ProxyInitializeEvent())
+        try {
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            val original = RecordingContinuation()
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+                .execute(original)
+            download.advanceBy(12)
+            val attached = RecordingContinuation()
+            requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+                .execute(attached)
+            assertEquals(2, attempts)
+
+            val successor = RecordingContinuation()
+            requireNotNull(
+                    plugin.onPlayerConfiguration(PlayerConfigurationEvent(replacement, null))
+                )
+                .execute(successor)
+            terminalStatus(events, old)
+            assertEquals(0, original.resumes)
+            assertEquals(0, attached.resumes)
+            assertEquals(0, successor.resumes)
+
+            oldActive = false
+            repeat(2) {
+                plugin.onDisconnect(
+                    DisconnectEvent(old, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN)
+                )
+                terminalStatus(events, old)
+            }
+            assertEquals(1, original.resumes)
+            assertEquals(1, attached.resumes)
+            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(old, null)))
+            assertEquals(2, plugin.runtimeStatus().requested)
+            assertEquals(0, successor.resumes)
+            terminalStatus(events, replacement)
+            assertEquals(1, successor.resumes)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
+    fun saturatedDisplacedDisconnectIndexRejectsTheNewAdmissionWithoutDroppingOldWaits() {
+        val configured = settings().copy(downloadTimeoutSeconds = 12)
+        val clients = FakeClientFactory()
+        val events = FakeEventRegistry()
+        val download = FakeAdmissionDeadline()
+        val plugin =
+            plugin(
+                FakeConfigGateway(ConfigRegistrationResult.ready(), configured),
+                clients,
+                events = events,
+                downloadDeadline = download,
+                maxDisplacedDisconnects = 1,
+            )
+        plugin.onInitialize(ProxyInitializeEvent())
+        fun configure(player: Player): RecordingContinuation =
+            RecordingContinuation().also {
+                requireNotNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(player, null)))
+                    .execute(it)
+            }
+        fun closingPlayer(id: UUID): Player {
+            var attempts = 0
+            return player(id.toString()) {
+                if (++attempts == 1) error("disconnect failed before enqueue")
+            }
+        }
+        try {
+            clients.created.single().emit(readyState(configured, snapshot(configured)))
+            val first = closingPlayer(UUID(0, 1))
+            val firstOriginal = configure(first)
+            download.advanceBy(12)
+            val firstAttached = configure(first)
+            val firstSuccessor = player(first.uniqueId.toString())
+            val successorWait = configure(firstSuccessor)
+            terminalStatus(events, firstSuccessor)
+            assertEquals(1, successorWait.resumes)
+
+            val second = closingPlayer(UUID(0, 2))
+            val secondOriginal = configure(second)
+            download.advanceBy(12)
+            val secondAttached = configure(second)
+            val refusal = mutableListOf<String>()
+            val refused = player(second.uniqueId.toString(), disconnectMessage = { refusal += it })
+            assertNull(plugin.onPlayerConfiguration(PlayerConfigurationEvent(refused, null)))
+            assertTrue(refusal.single().contains("proxy is busy"))
+            assertEquals(3, plugin.runtimeStatus().requested)
+            plugin.onDisconnect(
+                DisconnectEvent(refused, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN)
+            )
+            assertEquals(0, firstOriginal.resumes)
+            assertEquals(0, firstAttached.resumes)
+            assertEquals(0, secondOriginal.resumes)
+            assertEquals(0, secondAttached.resumes)
+
+            plugin.onDisconnect(
+                DisconnectEvent(first, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN)
+            )
+            assertEquals(1, firstOriginal.resumes)
+            assertEquals(1, firstAttached.resumes)
+            val replacement = player(second.uniqueId.toString())
+            val replacementWait = configure(replacement)
+            terminalStatus(events, second)
+            assertEquals(0, replacementWait.resumes)
+            plugin.onDisconnect(
+                DisconnectEvent(second, DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN)
+            )
+            assertEquals(1, secondOriginal.resumes)
+            assertEquals(1, secondAttached.resumes)
+            assertEquals(0, replacementWait.resumes)
+            terminalStatus(events, replacement)
+            assertEquals(1, replacementWait.resumes)
+        } finally {
+            plugin.onShutdown(ProxyShutdownEvent())
+        }
+    }
+
+    @Test
     fun failedDisconnectRetryKeepsConfigurationClosedWithoutMoreAttempts() {
         val configured = settings().copy(downloadTimeoutSeconds = 12)
         val clients = FakeClientFactory()
@@ -2828,6 +2965,7 @@ class GroundsResourcePacksPluginTest {
         downloadDeadline: ResourcePackAdmissionDeadline = FakeAdmissionDeadline(),
         maxActivePacks: Int = 4096,
         maxWaitingForSnapshot: Int = 4096,
+        maxDisplacedDisconnects: Int = 4096,
     ) =
         GroundsResourcePacksPlugin(
             dataDirectory = directory,
@@ -2852,6 +2990,7 @@ class GroundsResourcePacksPluginTest {
             downloadDeadline = downloadDeadline,
             maxActivePacks = maxActivePacks,
             maxWaitingForSnapshot = maxWaitingForSnapshot,
+            maxDisplacedDisconnects = maxDisplacedDisconnects,
         )
 
     private fun fireSubscribed(plugin: GroundsResourcePacksPlugin, event: Any) {

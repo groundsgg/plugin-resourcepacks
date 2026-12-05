@@ -28,6 +28,7 @@ import gg.grounds.resourcepacks.client.PackSetSelection
 import java.net.URISyntaxException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.IdentityHashMap
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -78,6 +79,7 @@ internal constructor(
     downloadDeadline: ResourcePackAdmissionDeadline = ScheduledResourcePackAdmissionDeadline(),
     maxActivePacks: Int = 4096,
     maxWaitingForSnapshot: Int = 4096,
+    private val maxDisplacedDisconnects: Int = 4096,
 ) {
     @Inject
     constructor(
@@ -163,6 +165,7 @@ internal constructor(
         Translations.forBundle("gg.grounds.resourcepacks.messages", javaClass.classLoader)
     private val deadlines = Any()
     private val initialDeadlines = HashMap<java.util.UUID, InitialDeadline>()
+    private val displacedDisconnects = IdentityHashMap<Player, InitialDeliverySession>()
     private val coordinator =
         ResourcePackCoordinator(
             settings = configured::get,
@@ -339,24 +342,40 @@ internal constructor(
 
     @Subscribe
     fun onPlayerConfiguration(event: PlayerConfigurationEvent): EventTask? {
-        if (stopped.get()) return null
-        val playerId = event.player().uniqueId
+        val player = event.player()
+        if (stopped.get() || !player.isActive) return null
+        val playerId = player.uniqueId
         val completion = CompletableFuture<Void>()
-        val session = coordinator.newInitialSession(event.player(), completion)
-        val initial = InitialDeadline(event.player(), completion, session)
+        val session = coordinator.newInitialSession(player, completion)
+        val initial = InitialDeadline(player, completion, session)
         var previous: CompletableFuture<Void>? = null
-        var previousDisconnect: CompletableFuture<Void>? = null
+        var displaced: InitialDeliverySession? = null
+        var disconnectCapacityReached = false
         var replacedHandle: AutoCloseable? = null
         var registered = false
         try {
             val delivery =
-                coordinator.onLogin(event.player(), session) {
+                coordinator.onLogin(player, session) {
                     synchronized(deadlines) {
-                        if (stopped.get()) return@synchronized false
+                        if (stopped.get() || !player.isActive) return@synchronized false
+                        displaced = displacedDisconnects[player]
+                        if (displaced != null) return@synchronized false
                         val current = initialDeadlines[playerId]
-                        previous = configurationWaiter.begin(playerId, completion)
-                        previousDisconnect = current?.session?.disconnectQueued
-                        if (current?.player !== event.player()) {
+                        val closing = current?.session?.disconnectQueued
+                        if (
+                            current != null && current.player !== player && closing?.isDone == false
+                        ) {
+                            if (displacedDisconnects.size >= maxDisplacedDisconnects) {
+                                disconnectCapacityReached = true
+                                return@synchronized false
+                            }
+                            displacedDisconnects[current.player] = current.session
+                        }
+                        previous =
+                            configurationWaiter.begin(playerId, completion).takeIf {
+                                closing == null
+                            }
+                        if (current?.player !== player) {
                             appearanceTracker.get()?.reset(playerId)
                             sidebarTracker.get()?.reset(playerId)
                             dialogueTracker.get()?.reset(playerId)
@@ -368,6 +387,10 @@ internal constructor(
                         true
                     }
                 }
+            displaced?.let {
+                return closingConfigurationTask(playerId, it)
+            }
+            if (disconnectCapacityReached) return rejectReplacementAtDisconnectCapacity(player)
             when (delivery) {
                 InitialPackDelivery.SENT,
                 InitialPackDelivery.NO_REQUEST ->
@@ -378,7 +401,7 @@ internal constructor(
                 InitialPackDelivery.SEND_FAILED ->
                     abortInitial(playerId, session, ResourcePacksMessage.PACKS_UNAVAILABLE)
                 InitialPackDelivery.EXISTING_SESSION ->
-                    return existingConfigurationTask(playerId, event.player())
+                    return existingConfigurationTask(playerId, player)
             }
         } catch (failure: Throwable) {
             if (registered) abortInitial(playerId, session, ResourcePacksMessage.PACKS_UNAVAILABLE)
@@ -387,25 +410,29 @@ internal constructor(
             try {
                 replacedHandle?.close()
             } finally {
-                previous?.let { wait ->
-                    val closing = previousDisconnect
-                    if (closing == null) wait.complete(null)
-                    else closing.thenRun { wait.complete(null) }
-                }
+                previous?.complete(null)
             }
         }
         return if (completion.isDone) null else EventTask.resumeWhenComplete(completion)
     }
 
     private fun existingConfigurationTask(playerId: java.util.UUID, player: Player): EventTask? {
-        val existing =
-            synchronized(deadlines) { initialDeadlines[playerId]?.takeIf { it.player === player } }
-                ?: return null
-        val session = existing.session
+        val session =
+            synchronized(deadlines) {
+                initialDeadlines[playerId]?.takeIf { it.player === player }?.session
+                    ?: displacedDisconnects[player]
+            } ?: return null
+        return closingConfigurationTask(playerId, session)
+    }
+
+    private fun closingConfigurationTask(
+        playerId: java.util.UUID,
+        session: InitialDeliverySession,
+    ): EventTask? {
         val closing =
             session.disconnectQueued
-                ?: return existing.completion
-                    .takeUnless { it.isDone }
+                ?: return session.configuration
+                    ?.takeUnless { it.isDone }
                     ?.let(EventTask::resumeWhenComplete)
         if (closing.isDone) return null
         retryDisconnect(playerId, session)
@@ -440,21 +467,28 @@ internal constructor(
 
     @Subscribe
     fun onDisconnect(event: DisconnectEvent) {
-        val disconnected =
+        val (displaced, disconnected) =
             synchronized(deadlines) {
+                val closing = displacedDisconnects.remove(event.player)
+                if (closing != null) return@synchronized closing to null
+                val playerId = event.player.uniqueId
                 val initial =
-                    initialDeadlines[event.player.uniqueId]?.takeIf { it.player === event.player }
-                        ?: return@synchronized null
-                initialDeadlines.remove(event.player.uniqueId)
-                hudTracker.get()?.forget(event.player.uniqueId)
-                DisconnectedPlayer(
-                    initial,
-                    appearanceTracker.get()?.disconnectSnapshot(event.player.uniqueId),
-                    sidebarTracker.get()?.disconnectSnapshot(event.player.uniqueId),
-                    dialogueTracker.get()?.disconnectSnapshot(event.player.uniqueId),
-                    systemBadgeTracker.get()?.disconnectSnapshot(event.player.uniqueId),
-                )
-            } ?: return
+                    initialDeadlines[playerId]?.takeIf { it.player === event.player } ?: return
+                initialDeadlines.remove(playerId)
+                hudTracker.get()?.forget(playerId)
+                null to
+                    DisconnectedPlayer(
+                        initial,
+                        appearanceTracker.get()?.disconnectSnapshot(playerId),
+                        sidebarTracker.get()?.disconnectSnapshot(playerId),
+                        dialogueTracker.get()?.disconnectSnapshot(playerId),
+                        systemBadgeTracker.get()?.disconnectSnapshot(playerId),
+                    )
+            }
+        if (disconnected == null) {
+            displaced?.completeDisconnect()
+            return
+        }
         coordinator.forget(event.player.uniqueId, disconnected.initial.session)
         try {
             disconnected.initial.handle?.close()
@@ -524,14 +558,19 @@ internal constructor(
         dialogueStyleBridge.unregister()
         systemBadgeStyleBridge.unregister()
         snapshotDeadline.close()
-        val abandoned =
+        val (abandoned, displaced) =
             synchronized(deadlines) {
-                initialDeadlines.values.toList().also { initialDeadlines.clear() }
+                val current = initialDeadlines.values.toList()
+                val closing = displacedDisconnects.values.toList()
+                initialDeadlines.clear()
+                displacedDisconnects.clear()
+                current to closing
             }
         abandoned.forEach {
             it.handle?.close()
             it.session.completeDisconnect()
         }
+        displaced.forEach(InitialDeliverySession::completeDisconnect)
         configurationWaiter.clear()
         synchronized(lifecycle) {
             configToClose = configListener
@@ -819,15 +858,7 @@ internal constructor(
                     }
             }
         initial?.handle?.close()
-        val reason =
-            try {
-                messages.render(message, session.player)
-            } catch (_: Exception) {
-                log.warn(
-                    "Resource-pack disconnect message could not be rendered (messageKey=${message.id})"
-                )
-                Component.translatable("disconnect.disconnected")
-            }
+        val reason = disconnectMessage(message, session.player)
         session.disconnectReason = reason
         try {
             session.player.disconnect(reason)
@@ -840,6 +871,38 @@ internal constructor(
             retryDisconnect(playerId, session)
         }
     }
+
+    private fun rejectReplacementAtDisconnectCapacity(player: Player): EventTask? {
+        log.warn("Resource-pack offer rejected (phase=configuration, reason=disconnect_capacity)")
+        val reason = disconnectMessage(ResourcePacksMessage.PACKS_BUSY, player)
+        try {
+            player.disconnect(reason)
+            return null
+        } catch (failure: Exception) {
+            log.warn(
+                "Resource-pack disconnect failed (attempt=initial, errorType=${failure.javaClass.simpleName})"
+            )
+        }
+        try {
+            if (player.isActive) player.disconnect(reason)
+        } catch (failure: Exception) {
+            log.warn(
+                "Resource-pack disconnect failed (attempt=retry, errorType=${failure.javaClass.simpleName})"
+            )
+        }
+        // This connection never acquired an admission or a stored continuation.
+        return EventTask.withContinuation {}
+    }
+
+    private fun disconnectMessage(message: ResourcePacksMessage, player: Player): Component =
+        try {
+            messages.render(message, player)
+        } catch (_: Exception) {
+            log.warn(
+                "Resource-pack disconnect message could not be rendered (messageKey=${message.id})"
+            )
+            Component.translatable("disconnect.disconnected")
+        }
 
     private class InitialDeadline(
         val player: com.velocitypowered.api.proxy.Player,
