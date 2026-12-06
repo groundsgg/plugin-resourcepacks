@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.4](https://github.com/groundsgg/plugin-resourcepacks/compare/v1.4.3...v1.4.4) (2026-12-06)
+
+
+### Bug Fixes
+
+* **resourcepacks:** preserve pending ownership and bound join waits ([12b358f](https://github.com/groundsgg/plugin-resourcepacks/commit/12b358fd7d9167cdb8da126c0e66e6903e5dc96c))
+
 ## [1.4.3](https://github.com/groundsgg/plugin-resourcepacks/compare/v1.4.2...v1.4.3) (2026-12-05)
 
 
