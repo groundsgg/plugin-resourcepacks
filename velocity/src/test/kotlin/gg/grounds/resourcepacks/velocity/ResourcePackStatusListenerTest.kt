@@ -13,7 +13,11 @@ class ResourcePackStatusListenerTest {
         val metrics = ResourcePackMetrics()
         val log = FakeResourcePackLog()
         val listener =
-            ResourcePackStatusListener(metrics, { _, _ -> true }, { _, _ -> "v1.2.3" }, log)
+            ResourcePackStatusListener(
+                metrics,
+                { player, _, _ -> OwnedPackStatus(InitialDeliverySession(player), "v1.2.3") },
+                log,
+            )
         val player = player("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         val packId = UUID.fromString("11111111-1111-1111-1111-111111111111")
         metrics.requested()
@@ -46,13 +50,7 @@ class ResourcePackStatusListenerTest {
     fun `status listener ignores packs not sent by this plugin`() {
         val metrics = ResourcePackMetrics()
         val log = FakeResourcePackLog()
-        val listener =
-            ResourcePackStatusListener(
-                metrics,
-                { _, _ -> false },
-                { _, _ -> error("foreign packs must not be attributed") },
-                log,
-            )
+        val listener = ResourcePackStatusListener(metrics, { _, _, _ -> null }, log)
         val player = player("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         val packId = UUID.fromString("22222222-2222-2222-2222-222222222222")
 
@@ -73,7 +71,12 @@ class ResourcePackStatusListenerTest {
     fun `status listener retains ambiguous attribution for a pack sent by this plugin`() {
         val metrics = ResourcePackMetrics()
         val log = FakeResourcePackLog()
-        val listener = ResourcePackStatusListener(metrics, { _, _ -> true }, { _, _ -> null }, log)
+        val listener =
+            ResourcePackStatusListener(
+                metrics,
+                { player, _, _ -> OwnedPackStatus(InitialDeliverySession(player), null) },
+                log,
+            )
         val player = player("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         val packId = UUID.fromString("33333333-3333-3333-3333-333333333333")
 

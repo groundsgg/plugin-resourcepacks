@@ -7,22 +7,22 @@ import java.util.UUID
 
 internal class ResourcePackStatusListener(
     private val metrics: ResourcePackMetrics,
-    private val ownsPack: (Player, UUID?) -> Boolean,
-    private val targetId: (UUID, UUID?) -> String?,
+    private val ownership: (Player, UUID, PlayerResourcePackStatusEvent.Status) -> OwnedPackStatus?,
     private val log: ResourcePackLog,
-    private val statusObserver: (Player, UUID?, PlayerResourcePackStatusEvent.Status) -> Unit =
+    private val statusObserver:
+        (OwnedPackStatus, UUID, PlayerResourcePackStatusEvent.Status) -> Unit =
         { _, _, _ ->
         },
 ) {
     @Subscribe
     fun onStatus(event: PlayerResourcePackStatusEvent) {
-        if (!ownsPack(event.player, event.packId)) return
-        statusObserver(event.player, event.packId, event.status)
+        val packId = event.packId ?: return
+        val owned = ownership(event.player, packId, event.status) ?: return
+        statusObserver(owned, packId, event.status)
         metrics.record(event.status)
         log.info(
-            "Resource-pack status (playerId=${event.player.uniqueId}, packId=${event.packId}, " +
-                "targetId=${targetId(event.player.uniqueId, event.packId) ?: "unknown"}, " +
-                "status=${event.status})"
+            "Resource-pack status (playerId=${event.player.uniqueId}, packId=$packId, " +
+                "targetId=${owned.targetId ?: "unknown"}, status=${event.status})"
         )
     }
 }

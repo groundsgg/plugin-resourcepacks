@@ -1,5 +1,6 @@
 package gg.grounds.resourcepacks.velocity
 
+import com.velocitypowered.api.event.player.PlayerResourcePackStatusEvent.Status
 import com.velocitypowered.api.proxy.Player
 import gg.grounds.resourcepacks.client.PackSetClientState
 import java.util.UUID
@@ -29,6 +30,7 @@ class ResourcePackCoordinatorTest {
                 VelocityPackRequestFactory(),
             )
         coordinator.onLogin(online)
+        coordinator.observeStatus(online, resolvedPack().uuid, Status.SUCCESSFUL)
         state = state.copy(current = null)
         val pending = coordinator.newInitialSession(online)
         assertEquals(InitialPackDelivery.WAITING_FOR_SNAPSHOT, coordinator.onLogin(online, pending))
@@ -37,7 +39,8 @@ class ResourcePackCoordinatorTest {
 
         assertNull(coordinator.targetId(online.uniqueId, resolvedPack().uuid))
         state = readyState(configured, snapshot(configured))
-        coordinator.onLogin(online)
+        assertEquals(InitialPackDelivery.EXISTING_SESSION, coordinator.onLogin(online))
+        coordinator.onLogin(player(online.uniqueId.toString()))
         assertEquals(2, sends)
     }
 
@@ -118,6 +121,7 @@ class ResourcePackCoordinatorTest {
         val player = player("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
 
         coordinator.onLogin(player)
+        coordinator.observeStatus(player, resolvedPack().uuid, Status.SUCCESSFUL)
         coordinator.onLogin(player)
 
         assertEquals(listOf(player.uniqueId), sent)
@@ -192,6 +196,8 @@ class ResourcePackCoordinatorTest {
 
         coordinator.onLogin(first)
         coordinator.onLogin(second)
+        coordinator.observeStatus(first, resolvedPack().uuid, Status.SUCCESSFUL)
+        coordinator.observeStatus(second, resolvedPack().uuid, Status.SUCCESSFUL)
         state = readyState(settings, snapshot(settings, sequence = 2))
         coordinator.onSnapshot(state)
 
@@ -430,8 +436,10 @@ class ResourcePackCoordinatorTest {
                 VelocityPackRequestFactory(),
             )
         coordinator.onLogin(player)
+        coordinator.observeStatus(player, packId, Status.SUCCESSFUL)
         state = readyState(settings, snapshot(settings, sequence = 2))
         coordinator.onServerSwitch(player)
+        assertTrue(coordinator.ownsPack(player, packId))
         assertNull(coordinator.targetId(player.uniqueId, packId))
 
         coordinator.forget(player.uniqueId)
@@ -470,25 +478,26 @@ class ResourcePackCoordinatorTest {
 
     // Break caught: one pending player's failure must not starve other pending initial players.
     @Test
-    fun `pending snapshot delivery isolates failed send and retries only that player`() {
+    fun `pending snapshot delivery isolates and reports a failed send`() {
         val settings = settings()
         var state = readyState(settings, snapshot(settings)).copy(current = null)
         val failed = player("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")
         val healthy = player("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
         val attempts = mutableListOf<UUID>()
-        var failFirst = true
+        val completed = mutableMapOf<UUID, InitialPackDelivery>()
         val coordinator =
             ResourcePackCoordinator(
                 { settings },
                 { state },
                 PackSender { player, _ ->
                     attempts += player.uniqueId
-                    if (player.uniqueId == failed.uniqueId && failFirst) {
-                        failFirst = false
-                        error("first pending send failed")
-                    }
+                    if (player.uniqueId == failed.uniqueId) error("pending send failed")
                 },
                 VelocityPackRequestFactory(),
+                initialDeliveryCompleted =
+                    InitialPackDeliveryCompletion { playerId, _, result ->
+                        completed[playerId] = result
+                    },
             )
         coordinator.onLogin(failed)
         coordinator.onLogin(healthy)
@@ -499,8 +508,9 @@ class ResourcePackCoordinatorTest {
         coordinator.onSnapshot(state)
         coordinator.onSnapshot(state)
 
-        assertEquals(3, attempts.size)
-        assertEquals(failed.uniqueId, attempts.last())
+        assertEquals(2, attempts.size)
+        assertEquals(InitialPackDelivery.SEND_FAILED, completed[failed.uniqueId])
+        assertEquals(InitialPackDelivery.SENT, completed[healthy.uniqueId])
     }
 
     // Break caught: concurrent login/snapshot paths can race and send the same offer twice.
@@ -533,6 +543,41 @@ class ResourcePackCoordinatorTest {
         }
 
         assertEquals(1, calls.get())
+    }
+
+    @Test
+    fun `a stalled sender does not hold the admission lock for other players`() {
+        val configured = settings()
+        val state = readyState(configured, snapshot(configured))
+        val first = player(UUID(0, 1).toString())
+        val second = player(UUID(0, 2).toString())
+        val blocked = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val coordinator =
+            ResourcePackCoordinator(
+                { configured },
+                { state },
+                PackSender { player, _ ->
+                    if (player === first) {
+                        blocked.countDown()
+                        assertTrue(release.await(5, TimeUnit.SECONDS))
+                    }
+                },
+                VelocityPackRequestFactory(),
+            )
+        val executor = Executors.newFixedThreadPool(2)
+        try {
+            val waiting = executor.submit<InitialPackDelivery> { coordinator.onLogin(first) }
+            assertTrue(blocked.await(1, TimeUnit.SECONDS))
+            val other = executor.submit<InitialPackDelivery> { coordinator.onLogin(second) }
+            assertEquals(InitialPackDelivery.SENT, other.get(1, TimeUnit.SECONDS))
+            release.countDown()
+            assertEquals(InitialPackDelivery.SENT, waiting.get(1, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+            coordinator.clear()
+        }
     }
 
     // Break caught: disabling delivery can complete while an old dispatch has captured settings.

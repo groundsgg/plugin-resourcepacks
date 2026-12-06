@@ -20,6 +20,7 @@ data class ResourcePackSettings(
     var source: ResourcePackSourceSettings = ResourcePackSourceSettings(),
     var required: Boolean = true,
     var prompt: String = "Grounds benötigt seine Resourcepacks.",
+    var downloadTimeoutSeconds: Long = 180,
 ) {
     fun toClientSource(): PackSetSource {
         val channel =
