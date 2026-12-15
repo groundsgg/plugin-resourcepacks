@@ -22,7 +22,9 @@ data class ResourcePackSettings(
     var prompt: String = "Grounds benötigt seine Resourcepacks.",
     var downloadTimeoutSeconds: Long = 180,
 ) {
-    fun toClientSource(): PackSetSource {
+    fun toClientSource(): PackSetSource = toClientSource(System.getenv())
+
+    internal fun toClientSource(environment: Map<String, String>): PackSetSource {
         val channel =
             when (source.channel) {
                 "stable" -> PackSetChannel.STABLE
@@ -30,7 +32,17 @@ data class ResourcePackSettings(
                 else ->
                     throw IllegalArgumentException("Unsupported PackSet channel: ${source.channel}")
             }
-        val pin = source.pin ?: return PackSetSource(URI(source.baseUrl), source.packSet, channel)
+        // A Stage preview has its own channel and cache. Explicit releases always take priority.
+        val preview =
+            environment["RESOURCE_PACK_STAGE_PREVIEW"]?.takeIf {
+                environment["GROUNDS_ENVIRONMENT"] == "stage" &&
+                    channel == PackSetChannel.EDGE &&
+                    source.packSet == "grounds-global" &&
+                    it.matches(Regex("grounds-stage-[a-z0-9-]{1,48}"))
+            }
+        val pin =
+            source.pin
+                ?: return PackSetSource(URI(source.baseUrl), preview ?: source.packSet, channel)
         require(pin.type == "release") { "Unsupported PackSet pin type" }
         return PackSetSource.release(URI(source.baseUrl), source.packSet, pin.id)
     }
