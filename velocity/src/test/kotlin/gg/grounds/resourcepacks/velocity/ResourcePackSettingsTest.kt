@@ -10,6 +10,25 @@ import tools.jackson.databind.ObjectMapper
 
 class ResourcePackSettingsTest {
     @Test
+    fun stagePreviewIsIsolatedFromStableAndProduction() {
+        val settings = ResourcePackSettings()
+        val env =
+            mapOf(
+                "GROUNDS_ENVIRONMENT" to "stage",
+                "RESOURCE_PACK_STAGE_PREVIEW" to "grounds-stage-compass",
+            )
+        assertEquals("grounds-global", settings.toClientSource(env).packSet)
+        settings.source.channel = "edge"
+        assertEquals("grounds-stage-compass", settings.toClientSource(env).packSet)
+        assertEquals(
+            "grounds-global",
+            settings.toClientSource(env + ("GROUNDS_ENVIRONMENT" to "production")).packSet,
+        )
+        settings.source.pin = ResourcePackSourcePinSettings(id = "v1.0.0")
+        assertEquals("grounds-global", settings.toClientSource(env).packSet)
+    }
+
+    @Test
     fun `defaults provide the stable Grounds pack set`() {
         val settings = ResourcePackSettings()
 
