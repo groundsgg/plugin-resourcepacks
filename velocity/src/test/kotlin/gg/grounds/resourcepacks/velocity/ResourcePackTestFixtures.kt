@@ -109,8 +109,8 @@ internal fun releaseSnapshot(
             "version": "$version"
           },
           "minecraft": {
-            "resourcePackFormat": 97,
-            "version": "26.3"
+            "resourcePackFormat": 104,
+            "version": "26.4.1"
           },
           "packSet": "${source.packSet}",
           "packs": [
@@ -118,7 +118,7 @@ internal fun releaseSnapshot(
               "id": "grounds-content",
               "order": 0,
               "required": true,
-              "resourcePackFormat": 97,
+              "resourcePackFormat": 104,
               "role": "content",
               "sha1": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
               "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
@@ -130,7 +130,7 @@ internal fun releaseSnapshot(
               "id": "grounds-platform",
               "order": 1,
               "required": true,
-              "resourcePackFormat": 97,
+              "resourcePackFormat": 104,
               "role": "platform",
               "sha1": "dddddddddddddddddddddddddddddddddddddddd",
               "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
