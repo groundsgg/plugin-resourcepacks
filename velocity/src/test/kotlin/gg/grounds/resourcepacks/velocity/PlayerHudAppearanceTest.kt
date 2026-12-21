@@ -20,6 +20,8 @@ class PlayerHudAppearanceTest {
         tracker.loaded(id, pack)
         assertTrue(tracker.chatFontReady(id))
         assertTrue(HudAppearanceEnvironment.eligible(777, false))
+        assertTrue(HudAppearanceEnvironment.eligible(779, false))
+        assertFalse(HudAppearanceEnvironment.eligible(779, true))
         assertFalse(HudAppearanceEnvironment.eligible(777, true))
         assertFalse(HudAppearanceEnvironment.eligible(776, false))
         tracker.failed(id, pack)

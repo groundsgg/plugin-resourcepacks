@@ -16,7 +16,7 @@ dependencies {
             )
         }
     }
-    implementation("gg.grounds:resourcepacks-client:1.0.0")
+    implementation("gg.grounds:resourcepacks-client:0.0.0-edge.1.gad3f82c605be")
 
     testImplementation("gg.grounds:plugin-config-common:1.0.0")
     testImplementation("gg.grounds:plugin-proxy-api:2.13.0")

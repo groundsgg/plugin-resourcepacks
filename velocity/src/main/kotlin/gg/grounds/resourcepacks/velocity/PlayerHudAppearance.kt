@@ -19,7 +19,8 @@ internal object HudAppearanceEnvironment {
         return hashes.toSet()
     }
 
-    fun eligible(protocol: Int?, bedrock: Boolean?): Boolean = protocol == 777 && bedrock == false
+    fun eligible(protocol: Int?, bedrock: Boolean?): Boolean =
+        (protocol == 777 || protocol == 779) && bedrock == false
 }
 
 internal class ResourcePackPlayerHudAppearanceQuery(

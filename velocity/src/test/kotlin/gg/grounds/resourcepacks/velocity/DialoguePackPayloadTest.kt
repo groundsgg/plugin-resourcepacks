@@ -49,6 +49,8 @@ class DialoguePackPayloadTest {
             )
         assertEquals(setOf("a".repeat(40)), config.hashes)
         assertTrue(DialogueAppearanceEnvironment.eligible(777, false))
+        assertTrue(DialogueAppearanceEnvironment.eligible(779, false))
+        assertFalse(DialogueAppearanceEnvironment.eligible(779, true))
         assertFalse(DialogueAppearanceEnvironment.eligible(776, false))
         assertFalse(DialogueAppearanceEnvironment.eligible(777, true))
         assertFalse(DialogueAppearanceEnvironment.eligible(777, null))
