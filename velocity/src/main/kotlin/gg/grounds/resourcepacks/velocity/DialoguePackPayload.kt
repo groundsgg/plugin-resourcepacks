@@ -12,7 +12,7 @@ internal data class DialogueAppearanceEnvironment(val hashes: Set<String>, val a
         private val PIN = Regex("[0-9a-f]{64}")
 
         fun eligible(protocol: Int?, bedrock: Boolean?): Boolean =
-            (protocol == 777 || protocol == 779) && bedrock == false
+            protocol in 777..779 && bedrock == false
 
         fun from(environment: Map<String, String>): DialogueAppearanceEnvironment {
             val hash = environment["DIALOGUE_PACK_SHA1"].orEmpty()
