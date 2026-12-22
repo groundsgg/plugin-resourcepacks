@@ -15,5 +15,5 @@ internal object SidebarAppearanceEnvironment {
     }
 
     fun eligible(protocol: Int?, bedrock: Boolean?): Boolean =
-        (protocol == 777 || protocol == 779) && bedrock == false
+        protocol in 777..779 && bedrock == false
 }

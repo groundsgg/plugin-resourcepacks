@@ -18,7 +18,9 @@ class PlayerSidebarAppearanceTest {
             SidebarAppearanceEnvironment.from(mapOf("SIDEBAR_FONT_PACK_SHA1S" to "invalid"))
         }
         assertTrue(SidebarAppearanceEnvironment.eligible(777, false))
+        assertTrue(SidebarAppearanceEnvironment.eligible(778, false))
         assertTrue(SidebarAppearanceEnvironment.eligible(779, false))
+        assertFalse(SidebarAppearanceEnvironment.eligible(778, true))
         assertFalse(SidebarAppearanceEnvironment.eligible(779, true))
         assertFalse(SidebarAppearanceEnvironment.eligible(776, false))
         assertFalse(SidebarAppearanceEnvironment.eligible(777, true))
