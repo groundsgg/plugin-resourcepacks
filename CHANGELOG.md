@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.5.0](https://github.com/groundsgg/plugin-resourcepacks/compare/v1.4.3...v1.5.0) (2026-12-22)
+
+
+### Features
+
+* **packs:** enable Java 26.4 HUD, sidebar and dialogue packs ([#55](https://github.com/groundsgg/plugin-resourcepacks/issues/55)) ([57ee175](https://github.com/groundsgg/plugin-resourcepacks/commit/57ee1757d377718e1ec21ca82b2236491cf07bfc))
+* **packs:** recognize protocol 779 and format 104 for Minecraft 26.4.1 ([#54](https://github.com/groundsgg/plugin-resourcepacks/issues/54)) ([be8a022](https://github.com/groundsgg/plugin-resourcepacks/commit/be8a022d3dafc306ca6d26356574fa8eaf2532b3))
+* **stage:** isolate preview pack sets from global edge ([#53](https://github.com/groundsgg/plugin-resourcepacks/issues/53)) ([2cafe28](https://github.com/groundsgg/plugin-resourcepacks/commit/2cafe28deeed3a22be4082fba5399554ae02753d))
+
+
+### Bug Fixes
+
+* **resourcepacks:** preserve pending ownership and bound join waits ([12b358f](https://github.com/groundsgg/plugin-resourcepacks/commit/12b358fd7d9167cdb8da126c0e66e6903e5dc96c))
+
 ## [1.4.3](https://github.com/groundsgg/plugin-resourcepacks/compare/v1.4.2...v1.4.3) (2026-12-05)
 
 
